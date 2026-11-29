@@ -205,3 +205,66 @@ Reviewer: one bug, the Refining dots asked for pane frames while no Refining car
 10. A phase for keyframes that starts partway through a round, on the engine and the adapter, and `starting_at` in the adapter (item 14).
 11. Low: one frame-cap timer per view instead of per keyframes, or a doc line that GPUI's `with_max_fps` behaves the same (item 16).
 
+
+## Update to df4ce30
+
+ginga moved from `44f572c` to `df4ce30` (40 commits, all under "Unreleased" in its CHANGELOG; same `gpui-pre =0.3.12`). The update takes the breaking changes, drops the workarounds ginga now covers, and adds no new UI or motion. Each entry was written as it happened.
+
+### 17. `Presence::frame` now needs `&mut Window`
+
+- `crates/app/src/workspace.rs`, `render_main` (line 3868), `with_overlays` (4049) and `render_toast` (3239) took `window: &Window`, which was enough for the old `frame(&Window, &App)`. The new `frame(&mut Window, &mut App)` (it can defer a blur) made all three take `&mut Window`. Mechanical, but it ran up the call chain, and nothing in the CHANGELOG's "Breaking" line says the window became mutable: only that the return type changed.
+- `Shown`'s fields became `Drawn`'s methods (`content()`, `phase()`, `progress()`): six call sites, mechanical.
+
+### 18. `Drawn` still borrows the presence, so `cover` only fits content drawn from fields
+
+- Wanted: `shown.cover(menu)` for the File and Edit menus and the Review popover, as for the panels.
+- Got: `cover` has to be called while the `Drawn` (or `Shown`) is alive, and it borrows the presence mutably (item 5 still holds for `Drawn`). The menus and the popover are built by `&self` methods (`render_menu`, line 2937; `render_review_popover`, 3066), which cannot run while `self.menu_shown` is borrowed. They also come from `ui::Surface` (line 1570), the plain crate's engine `Presence` on a clock, so they would get a `Shown`, whose cover cannot take the focus when a way out takes no time.
+- Had to: keep `ui::input_cover` and `takes_input` for the menus and the popover (2964, 3107), and the toast's `small_button_at_rest` (ui.rs 143). Only the Library and Preferences moved to `cover`: their content is a field (`self.library.clone()`) or the presence's own content, so the closure that draws them borrows only other fields (`render_main`, `preferences_motion` at 3466).
+- Also: `Covered<E>` is `Styled` but not `ParentElement`, and `WithLook<E>` is `ParentElement` but not `Styled`, so the order is fixed: children, then `cover`, then `with_look`. Not documented, found by the compiler.
+
+### 19. The list adapter needs `&App`, and the list's logic lives in a crate without GPUI
+
+- Wanted: `ginga_gpui::PresenceList` in place of the engine list, for its clock, frame requests and reduced motion (proposal 1).
+- Got: every call takes `cx`, and `ListRows` was in `crates/ai`, which may not know GPUI (AGENTS.md), with its tests.
+- Had to: split it. `desafinado_ai::list_rows::ListRows` now keeps only the keys and the row height and answers three pure questions: how a change travels (`change`, line 76: close up or glide), where each row is placed (`places`, 96, handed to `place_all`), and how each item is drawn (`drawn`). `ui::RowList` (ui.rs 1442) holds the adapter beside it and makes the three calls. The tests keep the engine list and repeat that orchestration in a small `Rows` helper (list_rows.rs 169), so the GPUI wrapper's three calls are not themselves under test.
+- `places` returns a closure that `place_all` takes; it needed `+ use<K, T>` so it does not borrow `self`, which `place_all(self.rows.places(), ..)` next to `&mut self.list` requires.
+
+### 20. #74 (a sweep is not travel) has nothing left to fix here
+
+- The research for this update expected `row_frames` to stop calling `place_all(.., Instant)` on every frame. That code was batch 1's and was already replaced by #54's `ListRows`, which places rows as if the leaving ones were gone, so a sweep never changes a place it told. Nothing to remove. A test now pins what item 6 feared, a glide that goes on smoothly while a row above finishes leaving (`a_glide_goes_on_smoothly_when_a_row_above_finishes_leaving`).
+
+### 21. Reduced motion keeps fades for looks and `present`, not for `Presence`
+
+- The CHANGELOG says "Before, every value went at once, so a toast popped in and out." Our toast, the panels and the menus draw from a `Presence`'s progress, which mixes opacity and offset together; `show`/`hide` still go through `unless_reduced`, so their progress jumps and they still pop under reduced motion. Keeping the fade would mean two presences (one for the fade, one for the move) or drawing through `present`. Left as it was.
+- The other side: everything that enters through `ui::entering` (`.look(..).from(..)`) and the Spend bars now behave differently under reduced motion with no change of ours. Entries fade in over 260 ms with their offset taken at once; delayed ones (the Ask rows' cascade) wait their delay. The Spend bars stay empty for their cascade delay (up to 336 ms) and then jump to full. Before, all of these were there at once. This is ginga's intended reduced motion; noted because it changes what users of reduced motion see.
+
+### 22. The kept delay does not replace the hover card's timer
+
+- Item 10's timer (`EditorPane::wait_for_hover_card`, editor_pane.rs 2687) existed because reduced motion dropped the 160 ms delay. ginga now keeps it (#68), so the card could arrive through `Tween::delay` again.
+- But a delayed look still draws the card, invisible, for those 160 ms: it is laid out, counted in `drawn_cards`, and its hitbox takes the pointer over the text it covers. The timer does not draw the card until the pointer has rested. Kept the timer: it is hover intent, not motion.
+
+### 23. `behind` makes staggered dots one set of keyframes per dot, against the frame-cap advice
+
+- Wanted: the three working dots as one loop with a lag each (proposal 10), with the curve they had (1.2 s round, up to full at 40% on `InOutSine`, down to 0.35, each dot 160 ms behind the one before).
+- Got: `Keyframes::behind(lag)` reproduces it exactly (tested against the old formula every 10 ms over two rounds). But `behind` is per set, so it is three `Keyframes`, three clocks and three `at_most_every` timers per owner (`ui::WorkingDots`, ui.rs 1311). The loop page of the book says in one sentence that `behind` lets "staggered dots share one loop" and, a few lines on, that "values that should share a rate share one set". Started on the same frame (each `Looping` restarts on the first frame it is drawn) the three stay in step, so the view is still drawn once per 33 ms, but each dot wakes its own timer.
+- Also: under reduced motion a loop rests on its first stop, where the old code showed the dots full (`dot_levels(_, still: true)`). To drop that check the stops start at the peak (`dot_stops`, line 1281) and each dot is 480 ms further behind (`dot_lag`, 1293) to keep the old phase. It works, but the first stop now has two jobs: where the round starts and where it rests.
+- What got simpler: `dots_round`, `dot_levels`, `dot_opacity` and the reduced-motion check at each caller are gone; callers read `dots.frame(window, cx)` as `[f32; 3]`.
+
+### 24. The Library column still opens by hand
+
+- `ui::column_at` (line 1422) sets the column's width from the presence's progress. `with_look` could carry it as `Look::width`, but only as a mix of two width looks, longer than the one `.w()`; `.opened(id, progress)` (#90) opens by height only. Item 3 stays open for width.
+
+### What got simpler
+
+- No layer for absolute entries: `ui::entering` is one line, and `enters_in_a_layer` and its test are gone (item 8). The AI caret's flag, placed with `right(0)` when flipped, enters as it is.
+- `slid`, `risen`, `lifted` and `list_row` apply a look mixed by progress with `with_look` and one `look_at(from, progress)` that reuses `enter_looks`; `slide_at` is gone. Their offsets were margins or `relative` `top`; now they are painted, so nothing after them in the layout moves with them. No visible difference on the surfaces that use them (checked off-screen under Xvfb: Preferences, the Library, the Ask bubble, a Suggestion card).
+- `Way { progress, leaving }` in `workspace.rs` and the two `input_cover` children of the panels are gone; the panels now also lose the keyboard focus while they leave (U7), and when a way out takes no time.
+- `Workspace::preferences` (the field kept in step with `preferences_way`) is gone; `preferences()` reads `preferences_way.wanted()` (item 2).
+- The Ask bubble's ghost is `Presence::leaving(ghost, exit, cx)` instead of `present` then `hide` (item 7).
+- Preferences keep no `MotionClock` and ask for no frames; `ui::list_in_out(cx)` and `ui::list_glide(cx)`, which applied reduced motion to each half by hand, are one `list_motion()` with no `cx` (item 1, U2).
+
+### Earlier items now closed
+
+- Closed by ginga: 1 (list adapter, with item 19's split), 2 (`wanted`), 4 and U7 (`cover`, for the panels), 6 (by #54's design here, #74 for others), 7 (`leaving`), 8 (painted offset), 14 (`behind`), 16 (the cap's scope is now documented), U1 (`with_look`, except the column's width), U2.
+- Closed in ginga, workaround kept on purpose: 10 (delay kept under reduced motion; the hover card's timer stays, item 22).
+- Still open: 3 (width by progress, item 24), 5 (`Drawn` still borrows, item 18), 11 (no presets), 12 and 13 (no keyframes element under an id: `ui::Looping` and `away` stay), 15 (`InOut` is cubic; unchanged).
