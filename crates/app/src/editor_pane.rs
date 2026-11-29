@@ -2905,8 +2905,7 @@ impl EditorPane {
         let Some(ghost) = self.last_bubble.take() else {
             return;
         };
-        self.bubble_leaving = ui::Presence::present(ghost);
-        self.bubble_leaving.hide(ui::bubble_out(), cx);
+        self.bubble_leaving = ui::Presence::leaving(ghost, ui::bubble_out(), cx);
     }
 
     fn render_ask_row(
@@ -3088,7 +3087,7 @@ impl Render for EditorPane {
             .or_else(|| {
                 self.bubble_leaving
                     .frame(window, cx)
-                    .map(|shown| render_bubble_ghost(shown.content, shown.progress, roles))
+                    .map(|shown| render_bubble_ghost(shown.content(), shown.progress(), roles))
             });
         let press = Rc::clone(&self.pointer_down);
         let marks = self.render_note_marks(roles, cx);

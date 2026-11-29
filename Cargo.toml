@@ -21,8 +21,8 @@ rustix = { version = "1.1.6", features = ["fs", "process"] }
 gpui-kit = { version = "=0.9.1", features = ["tree-sitter-markdown"] }
 # The motion library, pinned to one revision of its GitHub repository. Both crates must
 # come from the same revision: the editor hands ginga's types to ginga-gpui.
-ginga = { git = "https://github.com/walteraandrade/ginga", rev = "44f572c3b77355ce7a198e7af1797391915d98a1" }
-ginga-gpui = { git = "https://github.com/walteraandrade/ginga", rev = "44f572c3b77355ce7a198e7af1797391915d98a1" }
+ginga = { git = "https://github.com/walteraandrade/ginga", rev = "df4ce308b10b464c28c16efeaada21a3d0f8c585" }
+ginga-gpui = { git = "https://github.com/walteraandrade/ginga", rev = "df4ce308b10b464c28c16efeaada21a3d0f8c585" }
 
 # The spell checker's dictionaries are slow to load unoptimized, which makes tests crawl.
 [profile.dev.package.spellbook]
