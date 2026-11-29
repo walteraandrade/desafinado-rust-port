@@ -1316,37 +1316,25 @@ fn enter_looks(from: Enter) -> (ginga_gpui::Look, ginga_gpui::Look) {
     )
 }
 
-/// `element` arriving from `from` when it is first drawn, after `delay`. A
-/// look's offset takes the place of an absolutely placed element's own, so
-/// such an element enters inside a layer that covers its parent and moves
-/// instead.
+/// `element` arriving from `from` when it is first drawn, after `delay`. The
+/// look's offset is painted from the element's own place, absolute or not.
 fn entering<E: Styled + IntoElement + 'static>(
     id: impl Into<ElementId>,
-    mut element: E,
+    element: E,
     from: Enter,
     delay: std::time::Duration,
     duration: std::time::Duration,
 ) -> AnyElement {
     let (start, rest) = enter_looks(from);
     let way = ginga_gpui::Tween::new(duration, ginga_gpui::Easing::OutExpo).delay(delay);
-    if enters_in_a_layer(element.style()) {
-        return div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .child(element)
-            .look(id, rest, way)
-            .from(start)
-            .into_any_element();
-    }
     element.look(id, rest, way).from(start).into_any_element()
 }
 
-/// Whether an element enters inside a layer that covers its parent: a look's
-/// offset would take the place of an absolutely placed element's own.
-fn enters_in_a_layer(style: &StyleRefinement) -> bool {
-    style.position == Some(Position::Absolute)
+/// How something that enters from `from` looks `progress` of the way in: a
+/// mix of [`enter_looks`], for a presence's progress.
+fn look_at(from: Enter, progress: f32) -> ginga_gpui::Look {
+    let (start, rest) = enter_looks(from);
+    start.mix(rest, progress.clamp(0., 1.))
 }
 
 pub fn enter_in_turn<E: Styled + IntoElement + 'static>(
@@ -1377,17 +1365,13 @@ pub fn panel_in_out() -> ginga_gpui::InOut {
 }
 
 /// `element` as much on screen as `progress` says: it fades and sits `slide`
-/// pixels to the side of its place, by its left margin, as `progress` falls.
-pub fn slid<E: Styled>(element: E, slide: f32, progress: f32) -> E {
-    let (opacity, x) = slide_at(slide, progress);
-    element.opacity(opacity).ml(px(x))
-}
-
-/// The opacity and the offset from its place of something that slides
-/// `slide` pixels into place, `progress` of the way in.
-pub fn slide_at(slide: f32, progress: f32) -> (f32, f32) {
-    let progress = progress.clamp(0., 1.);
-    (progress, enter_offset(Enter::Slide(slide), 1. - progress).0)
+/// pixels to the side of its place as `progress` falls.
+pub fn slid<E: Styled + IntoElement + 'static>(
+    element: E,
+    slide: f32,
+    progress: f32,
+) -> ginga_gpui::WithLook<E> {
+    element.with_look(look_at(Enter::Slide(slide), progress))
 }
 
 /// A column `progress` of its `full` width open.
@@ -1455,20 +1439,22 @@ pub fn list_row(
     progress: f32,
     offset: f32,
     height: Pixels,
-) -> Div {
+) -> ginga_gpui::WithLook<Div> {
     let (opacity, lift) = match phase {
         ginga_gpui::Phase::Entering => lift_at(LIST_ROW_LIFT, progress),
         ginga_gpui::Phase::Exiting => (progress.clamp(0., 1.), 0.),
         ginga_gpui::Phase::Present => (1., 0.),
     };
     div()
-        .relative()
-        .top(px(lift + offset))
         .when(phase == ginga_gpui::Phase::Exiting, |row| {
             row.h(height).overflow_hidden()
         })
-        .opacity(opacity)
         .child(row)
+        .with_look(
+            ginga_gpui::Look::new()
+                .offset(0., lift + offset)
+                .opacity(opacity),
+        )
 }
 
 /// The clock a view keeps for motion that lives in the plain crates.
@@ -1491,20 +1477,24 @@ pub fn bubble_out() -> ginga_gpui::Tween {
 }
 
 /// `element` as much on screen as `progress` says: it fades and sits `rise`
-/// pixels from its place as `progress` falls, by its top margin, so an
-/// absolutely placed element keeps its place.
-pub fn risen<E: Styled>(element: E, rise: f32, progress: f32) -> E {
-    element
-        .opacity(progress.clamp(0., 1.))
-        .mt(px(rise * (1. - progress)))
+/// pixels from its place as `progress` falls.
+pub fn risen<E: Styled + IntoElement + 'static>(
+    element: E,
+    rise: f32,
+    progress: f32,
+) -> ginga_gpui::WithLook<E> {
+    element.with_look(look_at(Enter::Rise(rise), progress))
 }
 
 /// `element` as much on screen as `progress` says: it fades in and lifts
 /// `lift` pixels into its place. Entering, leaving and the toast all lift
 /// with it.
-pub fn lifted<E: Styled>(element: E, lift: f32, progress: f32) -> E {
-    let (opacity, top) = lift_at(lift, progress);
-    element.opacity(opacity).relative().top(px(top))
+pub fn lifted<E: Styled + IntoElement + 'static>(
+    element: E,
+    lift: f32,
+    progress: f32,
+) -> ginga_gpui::WithLook<E> {
+    element.with_look(look_at(Enter::Lift(lift), progress))
 }
 
 /// The opacity and the offset from its place of something that lifts `lift`
@@ -2074,8 +2064,8 @@ mod tests {
         CaretInk, CaretSpot, SPELL_DOT, bytes_on_screen, caret_quads, dotted_line, word_spans,
     };
     use super::{
-        Enter, cascade_delay, dot_levels, dot_opacity, enter_looks, enter_offset,
-        enters_in_a_layer, grow_way, lift_at, panel_in_out, slide_at, takes_input,
+        Enter, cascade_delay, dot_levels, dot_opacity, enter_looks, enter_offset, grow_way,
+        lift_at, look_at, panel_in_out, takes_input,
     };
     use super::{breath_stops, dots_stops, gauge_stops};
     use desafinado_features::caret::{CaretSettings, CaretShape};
@@ -2237,19 +2227,13 @@ mod tests {
     }
 
     #[test]
-    fn only_an_absolutely_placed_element_enters_in_a_layer() {
-        use gpui_kit::{Styled as _, div};
-        assert!(enters_in_a_layer(div().absolute().left(px(40.)).style()));
-        assert!(!enters_in_a_layer(div().relative().style()));
-        assert!(!enters_in_a_layer(div().style()));
-    }
-
-    #[test]
     fn a_panel_slides_in_from_its_side_and_rests_in_place() {
-        assert_eq!(slide_at(-16., 0.), (0., -16.));
-        assert_eq!(slide_at(-16., 0.5), (0.5, -8.));
-        assert_eq!(slide_at(16., 1.), (1., 0.));
-        assert_eq!(slide_at(16., 1.5), (1., 0.));
+        use ginga_gpui::Look;
+        let slide = |progress| look_at(Enter::Slide(-16.), progress);
+        assert_eq!(slide(0.), Look::new().offset(-16., 0.).opacity(0.));
+        assert_eq!(slide(0.5), Look::new().offset(-8., 0.).opacity(0.5));
+        assert_eq!(slide(1.), Look::new().offset(0., 0.).opacity(1.));
+        assert_eq!(slide(1.5), slide(1.));
     }
 
     #[test]
@@ -2352,10 +2336,13 @@ mod tests {
     }
 
     #[test]
-    fn the_toast_lifts_as_an_entering_lift_does() {
+    fn the_toast_lifts_as_an_arriving_list_row_does() {
         for progress in [0., 0.5, 1.] {
-            let entering = (progress, enter_offset(Enter::Lift(10.), 1. - progress).1);
-            assert_eq!(lift_at(10., progress), entering);
+            let (opacity, top) = lift_at(10., progress);
+            assert_eq!(
+                look_at(Enter::Lift(10.), progress),
+                ginga_gpui::Look::new().offset(0., top).opacity(opacity)
+            );
         }
     }
 
