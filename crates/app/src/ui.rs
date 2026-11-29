@@ -1544,7 +1544,9 @@ pub fn lifted<E: Styled + IntoElement + 'static>(
 /// `element` of a surface in `phase`, covered while it leaves: it takes no
 /// clicks and the keyboard focus leaves it. The menus and the Review popover
 /// come from a [`Surface`] and only keep their phase, so the cover is made
-/// from that.
+/// from that. The cover only acts on a frame that draws the surface leaving;
+/// under reduced motion there is none, and `follow_surfaces` takes the focus
+/// away instead, so keep that blur.
 pub fn covered<E: ginga_gpui::Coverable>(
     element: E,
     phase: ginga_gpui::Phase,
