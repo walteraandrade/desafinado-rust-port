@@ -2932,12 +2932,11 @@ impl Workspace {
             }))
     }
 
-    /// A menu, `progress` of the way in. A menu that does not take input, on
-    /// its way out, is drawn the same under a cover, with no focus or keys.
+    /// A menu, `progress` of the way in, covered on its way out.
     fn render_menu(
         &self,
         face: MenuFace,
-        takes_input: bool,
+        phase: ginga_gpui::Phase,
         progress: f32,
         roles: Roles,
         cx: &mut Context<Self>,
@@ -2959,11 +2958,7 @@ impl Workspace {
             .left(left)
             .min_w(px(240.))
             .py(px(4.))
-            .children(rows);
-        if !takes_input {
-            return ui::risen(menu.child(ui::input_cover("menu-cover")), -4., progress);
-        }
-        let menu = menu
+            .children(rows)
             .key_context("Menu")
             .track_focus(&self.menu_focus)
             .on_action(cx.listener(|this, _: &MenuDown, _, cx| this.move_in_menu(true, cx)))
@@ -2980,7 +2975,7 @@ impl Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &MenuLeave, window, cx| this.leave_menu(window, cx)));
-        ui::risen(menu, -4., progress)
+        ui::risen(ui::covered(menu, phase), -4., progress)
     }
 
     fn render_menu_row(
@@ -3061,12 +3056,11 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The Review popover, `progress` of the way in. On its way out it is drawn
-    /// the same under a cover, with no keys.
+    /// The Review popover, `progress` of the way in, covered on its way out.
     fn render_review_popover(
         &self,
         input: &Entity<gpui_kit::component::input::InputState>,
-        takes_input: bool,
+        phase: ginga_gpui::Phase,
         progress: f32,
         roles: Roles,
         cx: &mut Context<Self>,
@@ -3074,14 +3068,12 @@ impl Workspace {
         let left = px(52.);
         let width = px(384.).min(self.viewport_width - left - px(8.));
         let popover = ui::popover_frame("review-popover", roles)
-            .when(takes_input, |this| {
-                this.key_context("ReviewPopover")
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if this.review_focus.take().is_some() {
-                            cx.notify();
-                        }
-                    }))
-            })
+            .key_context("ReviewPopover")
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.review_focus.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .absolute()
             .top(px(36.))
             .left(left)
@@ -3102,11 +3094,8 @@ impl Workspace {
                         this.confirm_review(&ConfirmReview, window, cx);
                     }),
                 ),
-            )
-            .when(!takes_input, |this| {
-                this.child(ui::input_cover("review-popover-cover"))
-            });
-        ui::risen(popover, -4., progress)
+            );
+        ui::risen(ui::covered(popover, phase), -4., progress)
     }
 
     fn render_leave(&self, roles: Roles, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3243,10 +3232,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let shown = self.toast.frame(window, cx)?;
-        let progress = shown.progress();
-        let takes_input = ui::takes_input(shown.phase());
         let toast = shown.content();
         let (text, tone, actions) = (toast.text.clone(), toast.tone, toast.actions.clone());
+        let frame = ui::toast_frame("toast", tone, roles).child(text).children(
+            actions.into_iter().enumerate().map(|(index, action)| {
+                ui::small_button(
+                    ("toast-action", index),
+                    action.label(),
+                    ButtonKind::Default,
+                    roles,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run_toast_action(&action, window, cx);
+                }))
+            }),
+        );
         Some(
             div()
                 .absolute()
@@ -3256,28 +3256,7 @@ impl Workspace {
                 .flex()
                 .justify_center()
                 .px(px(24.))
-                .child(ui::lifted(
-                    ui::toast_frame("toast", tone, roles).child(text).children(
-                        actions.into_iter().enumerate().map(|(index, action)| {
-                            let id = ("toast-action", index);
-                            if takes_input {
-                                ui::small_button(id, action.label(), ButtonKind::Default, roles)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.run_toast_action(&action, window, cx);
-                                    }))
-                            } else {
-                                ui::small_button_at_rest(
-                                    id,
-                                    action.label(),
-                                    ButtonKind::Default,
-                                    roles,
-                                )
-                            }
-                        }),
-                    ),
-                    10.,
-                    progress,
-                ))
+                .child(ui::lifted(shown.cover(frame), 10., shown.progress()))
                 .into_any_element(),
         )
     }
@@ -4097,13 +4076,7 @@ impl Workspace {
             this.child(self.render_leave(roles, cx))
         })
         .when_some(review, |this, (input, phase, progress)| {
-            this.child(self.render_review_popover(
-                &input,
-                ui::takes_input(phase),
-                progress,
-                roles,
-                cx,
-            ))
+            this.child(self.render_review_popover(&input, phase, progress, roles, cx))
         })
         .when(self.open_menu.is_some(), |this| {
             this.child(
@@ -4112,7 +4085,7 @@ impl Workspace {
             )
         })
         .when_some(menu, |this, (face, phase, progress)| {
-            this.child(self.render_menu(face, ui::takes_input(phase), progress, roles, cx))
+            this.child(self.render_menu(face, phase, progress, roles, cx))
         })
     }
 }

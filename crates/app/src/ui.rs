@@ -138,25 +138,6 @@ pub fn small_button(
     )
 }
 
-/// A small button that keeps its look but takes no pointer: no click, hover
-/// or hand cursor, as on a surface on its way out.
-pub fn small_button_at_rest(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    kind: ButtonKind,
-    roles: Roles,
-) -> Stateful<Div> {
-    any_button(
-        id,
-        label,
-        kind,
-        ButtonSize::Small,
-        Control::default(),
-        false,
-        roles,
-    )
-}
-
 pub fn sized_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -771,10 +752,6 @@ pub fn replacement_block(
 
 pub fn popover_frame(id: impl Into<ElementId>, roles: Roles) -> Stateful<Div> {
     popover_surface(roles).id(id).occlude()
-}
-
-pub fn input_cover(id: impl Into<ElementId>) -> Stateful<Div> {
-    div().id(id).absolute().inset_0().occlude()
 }
 
 pub fn scrolled(content: impl IntoElement, handle: &ScrollHandle) -> Div {
@@ -1504,21 +1481,24 @@ pub fn list_row(
     offset: f32,
     height: Pixels,
 ) -> ginga_gpui::WithLook<Div> {
-    let (opacity, lift) = match phase {
-        ginga_gpui::Phase::Entering => lift_at(LIST_ROW_LIFT, progress),
-        ginga_gpui::Phase::Exiting => (progress.clamp(0., 1.), 0.),
-        ginga_gpui::Phase::Present => (1., 0.),
-    };
     div()
         .when(phase == ginga_gpui::Phase::Exiting, |row| {
             row.h(height).overflow_hidden()
         })
         .child(row)
-        .with_look(
-            ginga_gpui::Look::new()
-                .offset(0., lift + offset)
-                .opacity(opacity),
-        )
+        .with_look(list_row_look(phase, progress, offset))
+}
+
+/// How a row of a list looks this frame, `offset` away from where it is laid
+/// out: lifting in, fading out, or at rest.
+fn list_row_look(phase: ginga_gpui::Phase, progress: f32, offset: f32) -> ginga_gpui::Look {
+    let look = match phase {
+        ginga_gpui::Phase::Entering => look_at(Enter::Lift(LIST_ROW_LIFT), progress),
+        ginga_gpui::Phase::Exiting => ginga_gpui::Look::new().opacity(progress.clamp(0., 1.)),
+        ginga_gpui::Phase::Present => ginga_gpui::Look::new(),
+    };
+    let (x, lift) = look.offset.unwrap_or_default();
+    look.offset(x, lift + offset)
 }
 
 /// The clock a view keeps for motion that lives in the plain crates.
@@ -1561,18 +1541,20 @@ pub fn lifted<E: Styled + IntoElement + 'static>(
     element.with_look(look_at(Enter::Lift(lift), progress))
 }
 
-/// The opacity and the offset from its place of something that lifts `lift`
-/// pixels into place, `progress` of the way in.
-pub fn lift_at(lift: f32, progress: f32) -> (f32, f32) {
-    let progress = progress.clamp(0., 1.);
-    (progress, enter_offset(Enter::Lift(lift), 1. - progress).1)
-}
-
-/// Whether a surface that comes and goes takes clicks, keys and the focus:
-/// not once it is on its way out. Toasts, menus and the Review popover follow
-/// it.
-pub fn takes_input(phase: ginga_gpui::Phase) -> bool {
-    phase != ginga_gpui::Phase::Exiting
+/// `element` of a surface in `phase`, covered while it leaves: it takes no
+/// clicks and the keyboard focus leaves it. The menus and the Review popover
+/// come from a [`Surface`] and only keep their phase, so the cover is made
+/// from that.
+pub fn covered<E: ginga_gpui::Coverable>(
+    element: E,
+    phase: ginga_gpui::Phase,
+) -> ginga_gpui::Covered<E> {
+    let shown = ginga_gpui::Shown {
+        content: &(),
+        phase,
+        progress: 1.,
+    };
+    ginga_gpui::CoverExt::cover(&shown, element)
 }
 
 /// How a menu or a popover arrives and leaves: it rises into place and fades
@@ -2109,8 +2091,8 @@ mod tests {
         CaretInk, CaretSpot, SPELL_DOT, bytes_on_screen, caret_quads, dotted_line, word_spans,
     };
     use super::{
-        Enter, cascade_delay, dot_lag, dot_stops, enter_looks, enter_offset, grow_way, lift_at,
-        look_at, panel_in_out, takes_input,
+        Enter, cascade_delay, dot_lag, dot_stops, enter_looks, enter_offset, grow_way,
+        list_row_look, look_at, panel_in_out,
     };
     use super::{breath_stops, gauge_stops};
     use desafinado_features::caret::{CaretSettings, CaretShape};
@@ -2396,27 +2378,27 @@ mod tests {
 
     #[test]
     fn a_lift_fades_in_as_it_rises_into_place() {
-        assert_eq!(lift_at(10., 0.), (0., 10.));
-        assert_eq!(lift_at(10., 0.5), (0.5, 5.));
-        assert_eq!(lift_at(10., 1.), (1., 0.));
+        use ginga_gpui::Look;
+        let lift = |progress| look_at(Enter::Lift(10.), progress);
+        assert_eq!(lift(0.), Look::new().offset(0., 10.).opacity(0.));
+        assert_eq!(lift(0.5), Look::new().offset(0., 5.).opacity(0.5));
+        assert_eq!(lift(1.), Look::new().offset(0., 0.).opacity(1.));
     }
 
     #[test]
-    fn the_toast_lifts_as_an_arriving_list_row_does() {
-        for progress in [0., 0.5, 1.] {
-            let (opacity, top) = lift_at(10., progress);
-            assert_eq!(
-                look_at(Enter::Lift(10.), progress),
-                ginga_gpui::Look::new().offset(0., top).opacity(opacity)
-            );
-        }
-    }
-
-    #[test]
-    fn a_surface_takes_input_until_it_leaves() {
-        use ginga_gpui::Phase;
-        assert!(takes_input(Phase::Entering));
-        assert!(takes_input(Phase::Present));
-        assert!(!takes_input(Phase::Exiting));
+    fn a_list_row_lifts_in_fades_out_and_keeps_its_offset() {
+        use ginga_gpui::{Look, Phase};
+        assert_eq!(
+            list_row_look(Phase::Entering, 0.5, 20.),
+            Look::new().offset(0., -3. + 20.).opacity(0.5)
+        );
+        assert_eq!(
+            list_row_look(Phase::Exiting, 0.25, -8.),
+            Look::new().offset(0., -8.).opacity(0.25)
+        );
+        assert_eq!(
+            list_row_look(Phase::Present, 1., 4.),
+            Look::new().offset(0., 4.)
+        );
     }
 }
