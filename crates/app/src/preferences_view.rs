@@ -1,4 +1,3 @@
-use desafinado_ai::list_rows::ListRows;
 use desafinado_ai::quick_action_settings::{
     QuickActionDraft, QuickActionDraftErrors, QuickActionSettings, QuickActionSlot,
     add_user_quick_action, check_quick_action_draft, draft_is_valid, is_user_quick_action,
@@ -145,8 +144,7 @@ fn rows_of(settings: &QuickActionSettings) -> Vec<(String, SharedString)> {
 
 pub struct PreferencesPanel {
     settings: QuickActionSettings,
-    rows: ListRows<String, SharedString>,
-    clock: ui::MotionClock,
+    rows: ui::RowList<String, SharedString>,
     editing: Editing,
     draft: Option<Draft>,
     created: u32,
@@ -159,12 +157,10 @@ impl PreferencesPanel {
     pub fn new(settings: QuickActionSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let mut clock = ui::MotionClock::default();
-        let rows = ListRows::new(rows_of(&settings), QUICK_ACTION_ROW, clock.now(cx));
+        let rows = ui::RowList::new(rows_of(&settings), QUICK_ACTION_ROW, cx);
         Self {
             settings,
             rows,
-            clock,
             editing: Editing::None,
             draft: None,
             created: 0,
@@ -183,19 +179,17 @@ impl PreferencesPanel {
         if next == self.settings {
             return;
         }
-        let now = self.clock.now(cx);
-        self.rows.change(rows_of(&next), ui::list_motion(cx), now);
+        self.rows.change(rows_of(&next), cx);
         self.settings.clone_from(&next);
         cx.emit(PreferencesEvent::QuickActions(next));
         cx.notify();
     }
 
-    /// The Quick action rows to draw this frame, and whether any of them is
-    /// still on its way.
-    fn shown_rows(&mut self, cx: &mut Context<Self>) -> (Vec<ShownRow>, bool) {
-        let now = self.clock.now(cx);
-        let (rows, moving) = self.rows.frame(now);
-        let shown = rows
+    /// The Quick action rows to draw this frame, asking for the next one
+    /// while any of them is on its way.
+    fn shown_rows(&mut self, window: &Window, cx: &App) -> Vec<ShownRow> {
+        self.rows
+            .frame(window, cx)
             .into_iter()
             .map(|row| ShownRow {
                 index: row.index,
@@ -205,8 +199,7 @@ impl PreferencesPanel {
                 height: row.height,
                 leaving: row.content.clone(),
             })
-            .collect();
-        (shown, moving)
+            .collect()
     }
 
     fn start_draft(
@@ -923,10 +916,7 @@ impl Focusable for PreferencesPanel {
 impl Render for PreferencesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let roles = theme::roles(cx);
-        let (shown, moving) = self.shown_rows(cx);
-        if moving {
-            window.request_animation_frame();
-        }
+        let shown = self.shown_rows(window, cx);
         let root = div()
             .id("preferences")
             .key_context("Preferences")

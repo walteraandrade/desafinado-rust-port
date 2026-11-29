@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarHandle};
 use gpui_kit::{base::TextViewStyle, prelude::FluentBuilder as _, *};
 
-use desafinado_ai::list_rows::ListMotion;
+use desafinado_ai::list_rows::{ListMotion, ListRow, ListRows};
 use desafinado_features::caret::{CaretSettings, CaretShape};
 use ginga_gpui::LookExt as _;
 
@@ -1395,30 +1395,51 @@ pub fn column_at(column: Div, full: Pixels, progress: f32) -> Div {
     column.w(full * progress.clamp(0., 1.))
 }
 
-/// How a row of a list arrives and leaves: it lifts in and shrinks away, or
-/// does neither when the desktop asks for less motion.
-pub fn list_in_out(cx: &App) -> ginga_gpui::InOut {
-    if cx.reduce_motion() {
-        return ginga_gpui::InOut::INSTANT;
-    }
-    ginga_gpui::InOut::new(
-        ginga_gpui::Tween::new(MOTION_ENTER, ginga_gpui::Easing::OutExpo),
-        ginga_gpui::Tween::new(MOTION_LEAVE, ginga_gpui::Easing::OutQuart),
-    )
-}
-
-/// How a row of a list glides to its new place.
-pub fn list_glide(cx: &App) -> ginga_gpui::Transition {
-    let glide = ginga_gpui::Tween::new(MOTION_ENTER, ginga_gpui::Easing::OutExpo);
-    ginga_gpui::unless_reduced(glide, cx)
-}
-
-/// How the rows of a list arrive, leave and glide. The rows below a deleted
-/// row close up on its way out (`ListMotion::close_up`).
-pub fn list_motion(cx: &App) -> ListMotion {
+/// How the rows of a list arrive, leave and glide: a row lifts in, shrinks
+/// away, and the rows below a deleted row close up on its way out
+/// (`ListMotion::close_up`). [`RowList`] takes it all at once when the
+/// desktop asks for less motion.
+pub fn list_motion() -> ListMotion {
     ListMotion {
-        in_out: list_in_out(cx),
-        glide: list_glide(cx),
+        in_out: ginga_gpui::InOut::new(
+            ginga_gpui::Tween::new(MOTION_ENTER, ginga_gpui::Easing::OutExpo),
+            ginga_gpui::Tween::new(MOTION_LEAVE, ginga_gpui::Easing::OutQuart),
+        ),
+        glide: ginga_gpui::Tween::new(MOTION_ENTER, ginga_gpui::Easing::OutExpo).into(),
+    }
+}
+
+/// Rows of one height that arrive, leave and glide, on their view's clock:
+/// ginga's list presence, with the places [`ListRows`] gives it.
+pub struct RowList<K, T> {
+    list: ginga_gpui::PresenceList<K, T>,
+    rows: ListRows<K>,
+}
+
+impl<K: PartialEq + Clone, T> RowList<K, T> {
+    /// A list that holds `items` from the start: nothing arrives.
+    pub fn new(items: impl IntoIterator<Item = (K, T)>, height: f32, cx: &App) -> Self {
+        let mut list = Self {
+            list: ginga_gpui::PresenceList::new(),
+            rows: ListRows::new(height),
+        };
+        list.change(items, cx);
+        list
+    }
+
+    /// Makes the list hold `items`, in that order: a new row arrives, a
+    /// missing one leaves, and the rest glide to their places or close up.
+    pub fn change(&mut self, items: impl IntoIterator<Item = (K, T)>, cx: &App) {
+        let items: Vec<(K, T)> = items.into_iter().collect();
+        let motion = list_motion();
+        let travel = self.rows.change(items.iter().map(|(key, _)| key), &motion);
+        self.list.sync(items, motion.in_out, cx);
+        self.list.place_all(self.rows.places(), travel, cx);
+    }
+
+    /// The rows to draw this frame, asking for the next one while any moves.
+    pub fn frame(&mut self, window: &Window, cx: &App) -> Vec<ListRow<'_, K, T>> {
+        self.rows.drawn(self.list.frame(window, cx))
     }
 }
 
