@@ -23,7 +23,7 @@ pub struct AiCaret {
     travel: CaretTravel,
     clock: ui::MotionClock,
     breath: ui::Looping<2>,
-    dots: ui::Looping<2>,
+    dots: ui::WorkingDots,
 }
 
 pub type AiCaretView = Island<AiCaret>;
@@ -34,7 +34,7 @@ pub fn new(pane: &Entity<EditorPane>, cx: &mut App) -> Entity<AiCaretView> {
         travel: CaretTravel::default(),
         clock: ui::MotionClock::default(),
         breath: ui::breath(),
-        dots: ui::dots_round(),
+        dots: ui::working_dots(),
     };
     cx.new(|_| Island::new(caret, draw))
 }
@@ -79,7 +79,7 @@ fn draw(caret: &mut AiCaret, window: &mut Window, cx: &mut Context<AiCaretView>)
         window.request_animation_frame();
     }
     let breath = caret.breath.frame(window, cx);
-    let dots = ui::dot_levels(caret.dots.frame(window, cx), cx.reduce_motion());
+    let dots = caret.dots.frame(window, cx);
     caret_over_pane(&at, frame.spot, Pulse { breath, dots }, cx)
 }
 

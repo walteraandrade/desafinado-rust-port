@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarHandle};
 use gpui_kit::{base::TextViewStyle, prelude::FluentBuilder as _, *};
 
-use desafinado_ai::list_rows::ListMotion;
+use desafinado_ai::list_rows::{ListMotion, ListRow, ListRows, PresenceRows};
 use desafinado_features::caret::{CaretSettings, CaretShape};
 use ginga_gpui::LookExt as _;
 
@@ -134,25 +134,6 @@ pub fn small_button(
         kind,
         ButtonSize::Small,
         Control::default(),
-        roles,
-    )
-}
-
-/// A small button that keeps its look but takes no pointer: no click, hover
-/// or hand cursor, as on a surface on its way out.
-pub fn small_button_at_rest(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    kind: ButtonKind,
-    roles: Roles,
-) -> Stateful<Div> {
-    any_button(
-        id,
-        label,
-        kind,
-        ButtonSize::Small,
-        Control::default(),
-        false,
         roles,
     )
 }
@@ -773,10 +754,6 @@ pub fn popover_frame(id: impl Into<ElementId>, roles: Roles) -> Stateful<Div> {
     popover_surface(roles).id(id).occlude()
 }
 
-pub fn input_cover(id: impl Into<ElementId>) -> Stateful<Div> {
-    div().id(id).absolute().inset_0().occlude()
-}
-
 pub fn scrolled(content: impl IntoElement, handle: &ScrollHandle) -> Div {
     div()
         .relative()
@@ -940,7 +917,7 @@ pub fn column_text_width() -> Pixels {
 pub const AI_CARET_FLAG_MAX_WIDTH: Pixels = px(240.);
 
 /// The flag over the AI caret: "AI", the instruction on one line, and the
-/// working dots at `dots`, their [`dot_levels`].
+/// working dots at `dots`, from [`WorkingDots`].
 pub fn ai_caret_flag(label: impl Into<SharedString>, roles: Roles, dots: [f32; 3]) -> Div {
     ai_flag(roles)
         .max_w(AI_CARET_FLAG_MAX_WIDTH)
@@ -1215,7 +1192,10 @@ pub enum Enter {
 /// `with_max_fps(30.)` was.
 const MOTION_LOOP_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 const DOTS_ROUND: std::time::Duration = std::time::Duration::from_millis(1200);
-const DOTS_STAGGER: f32 = 160. / 1200.;
+/// How far each working dot plays behind the one before.
+const DOTS_STAGGER: std::time::Duration = std::time::Duration::from_millis(160);
+/// Where in its round a working dot is full: 40% in.
+const DOT_PEAK: std::time::Duration = std::time::Duration::from_millis(480);
 
 /// A loop a view draws, which plays from its first stop each time it comes
 /// back: [`Looping::frame`] while it is drawn, [`Looping::away`] on a frame
@@ -1272,11 +1252,23 @@ fn gauge_stops() -> LoopStops {
     round_trip(1., 0.25, 1800, ginga_gpui::Easing::Custom(ease_in_out))
 }
 
-fn dots_stops() -> LoopStops {
+/// A working dot's opacity through its round, counted from its peak, so it
+/// rests full when the desktop asks for less motion: down to 0.35 and back
+/// up 480 ms later.
+fn dot_stops() -> [ginga_gpui::Stop<f32>; 3] {
+    let sine = ginga_gpui::Easing::InOutSine;
     [
-        ginga_gpui::Stop::new(std::time::Duration::ZERO, 0., ginga_gpui::Easing::Linear),
-        ginga_gpui::Stop::new(DOTS_ROUND, 1., ginga_gpui::Easing::Linear),
+        ginga_gpui::Stop::new(std::time::Duration::ZERO, 1., ginga_gpui::Easing::Linear),
+        ginga_gpui::Stop::new(DOTS_ROUND.saturating_sub(DOT_PEAK), 0.35, sine),
+        ginga_gpui::Stop::new(DOTS_ROUND, 1., sine),
     ]
+}
+
+/// How far behind the start of a round each working dot plays: the first
+/// starts on its way up, 480 ms before its peak, and each other one 160 ms
+/// after the one before.
+fn dot_lag(index: u32) -> std::time::Duration {
+    DOT_PEAK + DOTS_STAGGER * index
 }
 
 /// The opacity of a mark while the model works: down to 0.45 and back up,
@@ -1291,10 +1283,39 @@ pub fn gauge_breath() -> Looping<2> {
     looping(gauge_stops(), true)
 }
 
-/// Where the working dots are in their round, from 0 to 1, 1.2 s a round;
-/// [`dot_levels`] turns it into each dot's opacity.
-pub fn dots_round() -> Looping<2> {
-    looping(dots_stops(), false)
+/// The three working dots, 1.2 s a round, each 160 ms behind the one before.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkingDots {
+    dots: [Looping<3>; 3],
+}
+
+impl WorkingDots {
+    /// Each dot's opacity this frame, asking for the next one.
+    pub fn frame(&mut self, window: &Window, cx: &App) -> [f32; 3] {
+        self.dots.each_mut().map(|dot| dot.frame(window, cx))
+    }
+
+    /// The dots are not drawn this frame; they start over when they are again.
+    pub fn away(&mut self) {
+        for dot in &mut self.dots {
+            dot.away();
+        }
+    }
+}
+
+pub fn working_dots() -> WorkingDots {
+    let dot = |index| {
+        Looping::new(
+            ginga_gpui::Keyframes::new(dot_stops())
+                .expect("three stops in order from zero")
+                .forever()
+                .behind(dot_lag(index))
+                .at_most_every(MOTION_LOOP_FRAME),
+        )
+    };
+    WorkingDots {
+        dots: [dot(0), dot(1), dot(2)],
+    }
 }
 
 pub fn enter<E: Styled + IntoElement + 'static>(
@@ -1316,37 +1337,25 @@ fn enter_looks(from: Enter) -> (ginga_gpui::Look, ginga_gpui::Look) {
     )
 }
 
-/// `element` arriving from `from` when it is first drawn, after `delay`. A
-/// look's offset takes the place of an absolutely placed element's own, so
-/// such an element enters inside a layer that covers its parent and moves
-/// instead.
+/// `element` arriving from `from` when it is first drawn, after `delay`. The
+/// look's offset is painted from the element's own place, absolute or not.
 fn entering<E: Styled + IntoElement + 'static>(
     id: impl Into<ElementId>,
-    mut element: E,
+    element: E,
     from: Enter,
     delay: std::time::Duration,
     duration: std::time::Duration,
 ) -> AnyElement {
     let (start, rest) = enter_looks(from);
     let way = ginga_gpui::Tween::new(duration, ginga_gpui::Easing::OutExpo).delay(delay);
-    if enters_in_a_layer(element.style()) {
-        return div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .child(element)
-            .look(id, rest, way)
-            .from(start)
-            .into_any_element();
-    }
     element.look(id, rest, way).from(start).into_any_element()
 }
 
-/// Whether an element enters inside a layer that covers its parent: a look's
-/// offset would take the place of an absolutely placed element's own.
-fn enters_in_a_layer(style: &StyleRefinement) -> bool {
-    style.position == Some(Position::Absolute)
+/// How something that enters from `from` looks `progress` of the way in: a
+/// mix of [`enter_looks`], for a presence's progress.
+fn look_at(from: Enter, progress: f32) -> ginga_gpui::Look {
+    let (start, rest) = enter_looks(from);
+    start.mix(rest, progress.clamp(0., 1.))
 }
 
 pub fn enter_in_turn<E: Styled + IntoElement + 'static>(
@@ -1377,17 +1386,13 @@ pub fn panel_in_out() -> ginga_gpui::InOut {
 }
 
 /// `element` as much on screen as `progress` says: it fades and sits `slide`
-/// pixels to the side of its place, by its left margin, as `progress` falls.
-pub fn slid<E: Styled>(element: E, slide: f32, progress: f32) -> E {
-    let (opacity, x) = slide_at(slide, progress);
-    element.opacity(opacity).ml(px(x))
-}
-
-/// The opacity and the offset from its place of something that slides
-/// `slide` pixels into place, `progress` of the way in.
-pub fn slide_at(slide: f32, progress: f32) -> (f32, f32) {
-    let progress = progress.clamp(0., 1.);
-    (progress, enter_offset(Enter::Slide(slide), 1. - progress).0)
+/// pixels to the side of its place as `progress` falls.
+pub fn slid<E: Styled + IntoElement + 'static>(
+    element: E,
+    slide: f32,
+    progress: f32,
+) -> ginga_gpui::WithLook<E> {
+    element.with_look(look_at(Enter::Slide(slide), progress))
 }
 
 /// A column `progress` of its `full` width open.
@@ -1395,30 +1400,71 @@ pub fn column_at(column: Div, full: Pixels, progress: f32) -> Div {
     column.w(full * progress.clamp(0., 1.))
 }
 
-/// How a row of a list arrives and leaves: it lifts in and shrinks away, or
-/// does neither when the desktop asks for less motion.
-pub fn list_in_out(cx: &App) -> ginga_gpui::InOut {
-    if cx.reduce_motion() {
-        return ginga_gpui::InOut::INSTANT;
-    }
-    ginga_gpui::InOut::new(
-        ginga_gpui::Tween::new(MOTION_ENTER, ginga_gpui::Easing::OutExpo),
-        ginga_gpui::Tween::new(MOTION_LEAVE, ginga_gpui::Easing::OutQuart),
-    )
-}
-
-/// How a row of a list glides to its new place.
-pub fn list_glide(cx: &App) -> ginga_gpui::Transition {
-    let glide = ginga_gpui::Tween::new(MOTION_ENTER, ginga_gpui::Easing::OutExpo);
-    ginga_gpui::unless_reduced(glide, cx)
-}
-
-/// How the rows of a list arrive, leave and glide. The rows below a deleted
-/// row close up on its way out (`ListMotion::close_up`).
-pub fn list_motion(cx: &App) -> ListMotion {
+/// How the rows of a list arrive, leave and glide: a row lifts in, shrinks
+/// away, and the rows below a deleted row close up on its way out
+/// (`ListMotion::close_up`). [`RowList`] takes it all at once when the
+/// desktop asks for less motion.
+pub fn list_motion() -> ListMotion {
     ListMotion {
-        in_out: list_in_out(cx),
-        glide: list_glide(cx),
+        in_out: ginga_gpui::InOut::new(
+            ginga_gpui::Tween::new(MOTION_ENTER, ginga_gpui::Easing::OutExpo),
+            ginga_gpui::Tween::new(MOTION_LEAVE, ginga_gpui::Easing::OutQuart),
+        ),
+        glide: ginga_gpui::Tween::new(MOTION_ENTER, ginga_gpui::Easing::OutExpo).into(),
+    }
+}
+
+/// Rows of one height that arrive, leave and glide, on their view's clock:
+/// ginga's list presence, with the places [`ListRows`] gives it.
+pub struct RowList<K, T> {
+    list: ginga_gpui::PresenceList<K, T>,
+    rows: ListRows<K>,
+}
+
+impl<K: PartialEq + Clone, T> RowList<K, T> {
+    /// A list that holds `items` from the start: nothing arrives.
+    pub fn new(items: impl IntoIterator<Item = (K, T)>, height: f32, cx: &App) -> Self {
+        let mut list = Self {
+            list: ginga_gpui::PresenceList::new(),
+            rows: ListRows::new(height),
+        };
+        list.change(items, cx);
+        list
+    }
+
+    /// Makes the list hold `items`, in that order: a new row arrives, a
+    /// missing one leaves, and the rest glide to their places or close up.
+    pub fn change(&mut self, items: impl IntoIterator<Item = (K, T)>, cx: &App) {
+        let mut list = OnClock {
+            list: &mut self.list,
+            cx,
+        };
+        self.rows.change(&mut list, items, &list_motion());
+    }
+
+    /// The rows to draw this frame, asking for the next one while any moves.
+    pub fn frame(&mut self, window: &Window, cx: &App) -> Vec<ListRow<'_, K, T>> {
+        self.rows.drawn(self.list.frame(window, cx))
+    }
+}
+
+/// A view's list presence, read on its clock, for [`ListRows`] to fill.
+struct OnClock<'a, K, T> {
+    list: &'a mut ginga_gpui::PresenceList<K, T>,
+    cx: &'a App,
+}
+
+impl<K: PartialEq, T> PresenceRows<K, T> for OnClock<'_, K, T> {
+    fn sync(&mut self, items: Vec<(K, T)>, in_out: ginga_gpui::InOut) {
+        self.list.sync(items, in_out, self.cx);
+    }
+
+    fn place_all(
+        &mut self,
+        place: impl FnMut(usize, &ginga_gpui::ShownItem<'_, K, T>) -> f32,
+        travel: ginga_gpui::Transition,
+    ) {
+        self.list.place_all(place, travel, self.cx);
     }
 }
 
@@ -1434,20 +1480,25 @@ pub fn list_row(
     progress: f32,
     offset: f32,
     height: Pixels,
-) -> Div {
-    let (opacity, lift) = match phase {
-        ginga_gpui::Phase::Entering => lift_at(LIST_ROW_LIFT, progress),
-        ginga_gpui::Phase::Exiting => (progress.clamp(0., 1.), 0.),
-        ginga_gpui::Phase::Present => (1., 0.),
-    };
+) -> ginga_gpui::WithLook<Div> {
     div()
-        .relative()
-        .top(px(lift + offset))
         .when(phase == ginga_gpui::Phase::Exiting, |row| {
             row.h(height).overflow_hidden()
         })
-        .opacity(opacity)
         .child(row)
+        .with_look(list_row_look(phase, progress, offset))
+}
+
+/// How a row of a list looks this frame, `offset` away from where it is laid
+/// out: lifting in, fading out, or at rest.
+fn list_row_look(phase: ginga_gpui::Phase, progress: f32, offset: f32) -> ginga_gpui::Look {
+    let look = match phase {
+        ginga_gpui::Phase::Entering => look_at(Enter::Lift(LIST_ROW_LIFT), progress),
+        ginga_gpui::Phase::Exiting => ginga_gpui::Look::new().opacity(progress.clamp(0., 1.)),
+        ginga_gpui::Phase::Present => ginga_gpui::Look::new(),
+    };
+    let (x, lift) = look.offset.unwrap_or_default();
+    look.offset(x, lift + offset)
 }
 
 /// The clock a view keeps for motion that lives in the plain crates.
@@ -1470,34 +1521,42 @@ pub fn bubble_out() -> ginga_gpui::Tween {
 }
 
 /// `element` as much on screen as `progress` says: it fades and sits `rise`
-/// pixels from its place as `progress` falls, by its top margin, so an
-/// absolutely placed element keeps its place.
-pub fn risen<E: Styled>(element: E, rise: f32, progress: f32) -> E {
-    element
-        .opacity(progress.clamp(0., 1.))
-        .mt(px(rise * (1. - progress)))
+/// pixels from its place as `progress` falls.
+pub fn risen<E: Styled + IntoElement + 'static>(
+    element: E,
+    rise: f32,
+    progress: f32,
+) -> ginga_gpui::WithLook<E> {
+    element.with_look(look_at(Enter::Rise(rise), progress))
 }
 
 /// `element` as much on screen as `progress` says: it fades in and lifts
 /// `lift` pixels into its place. Entering, leaving and the toast all lift
 /// with it.
-pub fn lifted<E: Styled>(element: E, lift: f32, progress: f32) -> E {
-    let (opacity, top) = lift_at(lift, progress);
-    element.opacity(opacity).relative().top(px(top))
+pub fn lifted<E: Styled + IntoElement + 'static>(
+    element: E,
+    lift: f32,
+    progress: f32,
+) -> ginga_gpui::WithLook<E> {
+    element.with_look(look_at(Enter::Lift(lift), progress))
 }
 
-/// The opacity and the offset from its place of something that lifts `lift`
-/// pixels into place, `progress` of the way in.
-pub fn lift_at(lift: f32, progress: f32) -> (f32, f32) {
-    let progress = progress.clamp(0., 1.);
-    (progress, enter_offset(Enter::Lift(lift), 1. - progress).1)
-}
-
-/// Whether a surface that comes and goes takes clicks, keys and the focus:
-/// not once it is on its way out. Toasts, menus and the Review popover follow
-/// it.
-pub fn takes_input(phase: ginga_gpui::Phase) -> bool {
-    phase != ginga_gpui::Phase::Exiting
+/// `element` of a surface in `phase`, covered while it leaves: it takes no
+/// clicks and the keyboard focus leaves it. The menus and the Review popover
+/// come from a [`Surface`] and only keep their phase, so the cover is made
+/// from that. The cover only acts on a frame that draws the surface leaving;
+/// under reduced motion there is none, and `follow_surfaces` takes the focus
+/// away instead, so keep that blur.
+pub fn covered<E: ginga_gpui::Coverable>(
+    element: E,
+    phase: ginga_gpui::Phase,
+) -> ginga_gpui::Covered<E> {
+    let shown = ginga_gpui::Shown {
+        content: &(),
+        phase,
+        progress: 1.,
+    };
+    ginga_gpui::CoverExt::cover(&shown, element)
 }
 
 /// How a menu or a popover arrives and leaves: it rises into place and fades
@@ -1650,25 +1709,6 @@ fn dots(color: Hsla, levels: [f32; 3]) -> Div {
             .into_iter()
             .map(move |level| div().size(px(3.)).bg(color).opacity(level)),
     )
-}
-
-/// The three working dots' opacities at `round`, where a [`dots_round`] is:
-/// each dot rises and falls 160 ms after the one before. Still, they are full.
-pub fn dot_levels(round: f32, still: bool) -> [f32; 3] {
-    if still {
-        return [1.; 3];
-    }
-    [0., 1., 2.].map(|index| dot_opacity((round - DOTS_STAGGER * index).rem_euclid(1.)))
-}
-
-pub fn dot_opacity(phase: f32) -> f32 {
-    let sine = ginga_gpui::Easing::InOutSine;
-    let level = if phase < 0.4 {
-        sine.at(phase / 0.4)
-    } else {
-        sine.at((1. - phase) / 0.6)
-    };
-    0.35 + 0.65 * level
 }
 
 /// What a caret quad is painted with: the accent, or the canvas that hides
@@ -2053,10 +2093,10 @@ mod tests {
         CaretInk, CaretSpot, SPELL_DOT, bytes_on_screen, caret_quads, dotted_line, word_spans,
     };
     use super::{
-        Enter, cascade_delay, dot_levels, dot_opacity, enter_looks, enter_offset,
-        enters_in_a_layer, grow_way, lift_at, panel_in_out, slide_at, takes_input,
+        Enter, cascade_delay, dot_lag, dot_stops, enter_looks, enter_offset, grow_way,
+        list_row_look, look_at, panel_in_out,
     };
-    use super::{breath_stops, dots_stops, gauge_stops};
+    use super::{breath_stops, gauge_stops};
     use desafinado_features::caret::{CaretSettings, CaretShape};
     use gpui_kit::{point, px};
 
@@ -2216,19 +2256,13 @@ mod tests {
     }
 
     #[test]
-    fn only_an_absolutely_placed_element_enters_in_a_layer() {
-        use gpui_kit::{Styled as _, div};
-        assert!(enters_in_a_layer(div().absolute().left(px(40.)).style()));
-        assert!(!enters_in_a_layer(div().relative().style()));
-        assert!(!enters_in_a_layer(div().style()));
-    }
-
-    #[test]
     fn a_panel_slides_in_from_its_side_and_rests_in_place() {
-        assert_eq!(slide_at(-16., 0.), (0., -16.));
-        assert_eq!(slide_at(-16., 0.5), (0.5, -8.));
-        assert_eq!(slide_at(16., 1.), (1., 0.));
-        assert_eq!(slide_at(16., 1.5), (1., 0.));
+        use ginga_gpui::Look;
+        let slide = |progress| look_at(Enter::Slide(-16.), progress);
+        assert_eq!(slide(0.), Look::new().offset(-16., 0.).opacity(0.));
+        assert_eq!(slide(0.5), Look::new().offset(-8., 0.).opacity(0.5));
+        assert_eq!(slide(1.), Look::new().offset(0., 0.).opacity(1.));
+        assert_eq!(slide(1.5), slide(1.));
     }
 
     #[test]
@@ -2244,27 +2278,48 @@ mod tests {
         assert!((gauge.sample(ms(1800)).value - 0.25).abs() < 1e-5);
         assert!((gauge.sample(ms(900)).value - 0.625).abs() < 1e-3);
         assert!((gauge.sample(ms(450)).value - (1. - 0.75 * 0.125)).abs() < 1e-3);
-        let dots = Keyframes::new(dots_stops()).unwrap().forever();
-        assert!((dots.sample(ms(300)).value - 0.25).abs() < 1e-5);
-        assert!((dots.sample(ms(1500)).value - 0.25).abs() < 1e-5);
+    }
+
+    /// A working dot's opacity `phase` into its round, as the dots were drawn
+    /// before they moved onto ginga: up to full at 40% on a sine, then down.
+    fn dot_before(phase: f32) -> f32 {
+        let sine = ginga_gpui::Easing::InOutSine;
+        let level = if phase < 0.4 {
+            sine.at(phase / 0.4)
+        } else {
+            sine.at((1. - phase) / 0.6)
+        };
+        0.35 + 0.65 * level
+    }
+
+    fn dot(index: u32) -> ginga_gpui::ginga::Keyframes<f32, 3> {
+        ginga_gpui::ginga::Keyframes::new(dot_stops())
+            .unwrap()
+            .forever()
+            .behind(dot_lag(index))
     }
 
     #[test]
-    fn each_dot_rises_a_little_after_the_one_before() {
-        let [first, second, third] = dot_levels(0.4, false);
-        assert!((first - 1.).abs() < 1e-5);
-        assert!(second < first && third < second);
-        let later = dot_levels(0.4 + 160. / 1200., false);
-        assert!((later[1] - 1.).abs() < 1e-5);
-        assert_eq!(dot_levels(0.4, true), [1.; 3]);
+    fn the_working_dots_keep_their_curve_and_their_160_ms_stagger() {
+        let ms = std::time::Duration::from_millis;
+        for t in (0..2_400u16).step_by(10) {
+            for index in 0..3u16 {
+                let phase = (f32::from(t) / 1200. - f32::from(index) * 160. / 1200.).rem_euclid(1.);
+                let now = dot(index.into()).sample(ms(t.into())).value;
+                assert!(
+                    (now - dot_before(phase)).abs() < 1e-3,
+                    "dot {index} at {t} ms: {now}, was {}",
+                    dot_before(phase)
+                );
+            }
+        }
     }
 
+    /// Under reduced motion the adapter draws a loop's `rest()`; the round
+    /// starts at the peak so that is full.
     #[test]
-    fn a_dot_is_faint_at_the_ends_and_full_at_forty_percent() {
-        assert!((dot_opacity(0.) - 0.35).abs() < 1e-5);
-        assert!((dot_opacity(0.4) - 1.).abs() < 1e-5);
-        assert!((dot_opacity(1.) - 0.35).abs() < 1e-5);
-        assert!(dot_opacity(0.7) > 0.35 && dot_opacity(0.7) < 1.);
+    fn the_working_dots_rest_full_without_motion() {
+        assert!((0..3).all(|index| (dot(index).rest() - 1.).abs() < 1e-6));
     }
 
     #[test]
@@ -2325,24 +2380,27 @@ mod tests {
 
     #[test]
     fn a_lift_fades_in_as_it_rises_into_place() {
-        assert_eq!(lift_at(10., 0.), (0., 10.));
-        assert_eq!(lift_at(10., 0.5), (0.5, 5.));
-        assert_eq!(lift_at(10., 1.), (1., 0.));
+        use ginga_gpui::Look;
+        let lift = |progress| look_at(Enter::Lift(10.), progress);
+        assert_eq!(lift(0.), Look::new().offset(0., 10.).opacity(0.));
+        assert_eq!(lift(0.5), Look::new().offset(0., 5.).opacity(0.5));
+        assert_eq!(lift(1.), Look::new().offset(0., 0.).opacity(1.));
     }
 
     #[test]
-    fn the_toast_lifts_as_an_entering_lift_does() {
-        for progress in [0., 0.5, 1.] {
-            let entering = (progress, enter_offset(Enter::Lift(10.), 1. - progress).1);
-            assert_eq!(lift_at(10., progress), entering);
-        }
-    }
-
-    #[test]
-    fn a_surface_takes_input_until_it_leaves() {
-        use ginga_gpui::Phase;
-        assert!(takes_input(Phase::Entering));
-        assert!(takes_input(Phase::Present));
-        assert!(!takes_input(Phase::Exiting));
+    fn a_list_row_lifts_in_fades_out_and_keeps_its_offset() {
+        use ginga_gpui::{Look, Phase};
+        assert_eq!(
+            list_row_look(Phase::Entering, 0.5, 20.),
+            Look::new().offset(0., -3. + 20.).opacity(0.5)
+        );
+        assert_eq!(
+            list_row_look(Phase::Exiting, 0.25, -8.),
+            Look::new().offset(0., -8.).opacity(0.25)
+        );
+        assert_eq!(
+            list_row_look(Phase::Present, 1., 4.),
+            Look::new().offset(0., 4.)
+        );
     }
 }

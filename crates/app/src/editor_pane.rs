@@ -280,7 +280,7 @@ pub struct EditorPane {
     hover_card: Option<String>,
     hover_wait: Option<Task<()>>,
     /// The working dots of a Suggestion being refined, and their levels this frame.
-    refining: ui::Looping<2>,
+    refining: ui::WorkingDots,
     refine_dots: [f32; 3],
     pub review: Option<ReviewRun>,
     pub(crate) pending: Option<crate::comment_review::PendingReview>,
@@ -396,7 +396,7 @@ impl EditorPane {
             hovered: None,
             hover_card: None,
             hover_wait: None,
-            refining: ui::dots_round(),
+            refining: ui::working_dots(),
             refine_dots: [1.; 3],
             review: None,
             pending: None,
@@ -2905,8 +2905,7 @@ impl EditorPane {
         let Some(ghost) = self.last_bubble.take() else {
             return;
         };
-        self.bubble_leaving = ui::Presence::present(ghost);
-        self.bubble_leaving.hide(ui::bubble_out(), cx);
+        self.bubble_leaving = ui::Presence::leaving(ghost, ui::bubble_out(), cx);
     }
 
     fn render_ask_row(
@@ -2970,7 +2969,7 @@ impl EditorPane {
             (item.id.as_str(), working)
         });
         self.refine_dots = if refining_on_screen(refining, shown) {
-            ui::dot_levels(self.refining.frame(window, cx), cx.reduce_motion())
+            self.refining.frame(window, cx)
         } else {
             self.refining.away();
             [1.; 3]
@@ -3088,7 +3087,7 @@ impl Render for EditorPane {
             .or_else(|| {
                 self.bubble_leaving
                     .frame(window, cx)
-                    .map(|shown| render_bubble_ghost(shown.content, shown.progress, roles))
+                    .map(|shown| render_bubble_ghost(shown.content(), shown.progress(), roles))
             });
         let press = Rc::clone(&self.pointer_down);
         let marks = self.render_note_marks(roles, cx);

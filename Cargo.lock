@@ -3548,12 +3548,12 @@ checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 [[package]]
 name = "ginga"
 version = "0.1.0"
-source = "git+https://github.com/walteraandrade/ginga?rev=44f572c3b77355ce7a198e7af1797391915d98a1#44f572c3b77355ce7a198e7af1797391915d98a1"
+source = "git+https://github.com/walteraandrade/ginga?rev=df4ce308b10b464c28c16efeaada21a3d0f8c585#df4ce308b10b464c28c16efeaada21a3d0f8c585"
 
 [[package]]
 name = "ginga-gpui"
 version = "0.1.0"
-source = "git+https://github.com/walteraandrade/ginga?rev=44f572c3b77355ce7a198e7af1797391915d98a1#44f572c3b77355ce7a198e7af1797391915d98a1"
+source = "git+https://github.com/walteraandrade/ginga?rev=df4ce308b10b464c28c16efeaada21a3d0f8c585#df4ce308b10b464c28c16efeaada21a3d0f8c585"
 dependencies = [
  "ginga",
  "gpui-pre",

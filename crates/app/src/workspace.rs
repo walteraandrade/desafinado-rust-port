@@ -54,6 +54,7 @@ use desafinado_platform::{
 };
 use desafinado_runtime::services::Services;
 use futures::{FutureExt as _, StreamExt as _, channel::mpsc::UnboundedReceiver, future::Shared};
+use ginga_gpui::CoverExt as _;
 use gpui_kit::{component::TitleBar, prelude::FluentBuilder as _, *};
 
 use crate::spelling::{NextIssue, PreviousIssue};
@@ -320,21 +321,6 @@ impl ToastAction {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Way {
-    progress: f32,
-    leaving: bool,
-}
-
-impl Way {
-    fn of<T>(shown: &ginga_gpui::Shown<'_, T>) -> Self {
-        Self {
-            progress: shown.progress,
-            leaving: shown.phase == ginga_gpui::Phase::Exiting,
-        }
-    }
-}
-
 struct Toast {
     text: SharedString,
     tone: ToastTone,
@@ -528,7 +514,6 @@ pub struct Workspace {
     quick_actions: QuickActionSettings,
     settings_saves: SettingsSaves,
     key_present: bool,
-    preferences: Option<Entity<PreferencesPanel>>,
     key_dialog: Option<Entity<KeyDialog>>,
     model_dialog: Option<Entity<ModelDialog>>,
     spend: Option<Entity<SpendView>>,
@@ -626,7 +611,6 @@ impl Workspace {
             quick_actions,
             settings_saves: SettingsSaves::default(),
             key_present,
-            preferences: None,
             key_dialog: None,
             model_dialog: None,
             spend: None,
@@ -1879,6 +1863,11 @@ impl Workspace {
         self.library_way.is_wanted()
     }
 
+    /// The open Preferences, not the ones on their way out.
+    fn preferences(&self) -> Option<&Entity<PreferencesPanel>> {
+        self.preferences_way.wanted()
+    }
+
     fn fold_library(&mut self, cx: &mut Context<Self>) {
         self.library_way.hide(ui::panel_in_out().exit, cx);
         self.search_unfolded = false;
@@ -2597,7 +2586,7 @@ impl Workspace {
     }
 
     fn focus_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match &self.preferences {
+        match self.preferences() {
             Some(preferences) => {
                 let handle = preferences.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
@@ -2613,7 +2602,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_menu = None;
-        if let Some(preferences) = &self.preferences {
+        if let Some(preferences) = self.preferences() {
             let handle = preferences.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
             return;
@@ -2624,7 +2613,7 @@ impl Workspace {
             &panel,
             window,
             |this, panel, event: &PreferencesEvent, window, cx| match event {
-                _ if this.preferences.as_ref() != Some(panel) => {}
+                _ if this.preferences() != Some(panel) => {}
                 PreferencesEvent::Close => {
                     this.close_preferences(cx);
                     this.focus_text(window, cx);
@@ -2642,13 +2631,12 @@ impl Workspace {
         );
         self._dialog_subscriptions.push(events);
         self.preferences_way
-            .show(panel.clone(), ui::panel_in_out().enter, cx);
-        self.preferences = Some(panel);
+            .show(panel, ui::panel_in_out().enter, cx);
         cx.notify();
     }
 
     fn close_preferences(&mut self, cx: &mut Context<Self>) {
-        if self.preferences.take().is_some() {
+        if self.preferences().is_some() {
             self.preferences_way.hide(ui::panel_in_out().exit, cx);
             cx.notify();
         }
@@ -2944,12 +2932,11 @@ impl Workspace {
             }))
     }
 
-    /// A menu, `progress` of the way in. A menu that does not take input, on
-    /// its way out, is drawn the same under a cover, with no focus or keys.
+    /// A menu, `progress` of the way in, covered on its way out.
     fn render_menu(
         &self,
         face: MenuFace,
-        takes_input: bool,
+        phase: ginga_gpui::Phase,
         progress: f32,
         roles: Roles,
         cx: &mut Context<Self>,
@@ -2971,11 +2958,7 @@ impl Workspace {
             .left(left)
             .min_w(px(240.))
             .py(px(4.))
-            .children(rows);
-        if !takes_input {
-            return ui::risen(menu.child(ui::input_cover("menu-cover")), -4., progress);
-        }
-        let menu = menu
+            .children(rows)
             .key_context("Menu")
             .track_focus(&self.menu_focus)
             .on_action(cx.listener(|this, _: &MenuDown, _, cx| this.move_in_menu(true, cx)))
@@ -2992,7 +2975,7 @@ impl Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &MenuLeave, window, cx| this.leave_menu(window, cx)));
-        ui::risen(menu, -4., progress)
+        ui::risen(ui::covered(menu, phase), -4., progress)
     }
 
     fn render_menu_row(
@@ -3073,12 +3056,11 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The Review popover, `progress` of the way in. On its way out it is drawn
-    /// the same under a cover, with no keys.
+    /// The Review popover, `progress` of the way in, covered on its way out.
     fn render_review_popover(
         &self,
         input: &Entity<gpui_kit::component::input::InputState>,
-        takes_input: bool,
+        phase: ginga_gpui::Phase,
         progress: f32,
         roles: Roles,
         cx: &mut Context<Self>,
@@ -3086,14 +3068,12 @@ impl Workspace {
         let left = px(52.);
         let width = px(384.).min(self.viewport_width - left - px(8.));
         let popover = ui::popover_frame("review-popover", roles)
-            .when(takes_input, |this| {
-                this.key_context("ReviewPopover")
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if this.review_focus.take().is_some() {
-                            cx.notify();
-                        }
-                    }))
-            })
+            .key_context("ReviewPopover")
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.review_focus.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .absolute()
             .top(px(36.))
             .left(left)
@@ -3114,11 +3094,8 @@ impl Workspace {
                         this.confirm_review(&ConfirmReview, window, cx);
                     }),
                 ),
-            )
-            .when(!takes_input, |this| {
-                this.child(ui::input_cover("review-popover-cover"))
-            });
-        ui::risen(popover, -4., progress)
+            );
+        ui::risen(ui::covered(popover, phase), -4., progress)
     }
 
     fn render_leave(&self, roles: Roles, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3251,14 +3228,25 @@ impl Workspace {
     fn render_toast(
         &mut self,
         roles: Roles,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let shown = self.toast.frame(window, cx)?;
-        let progress = shown.progress;
-        let takes_input = ui::takes_input(shown.phase);
-        let toast = shown.content;
+        let toast = shown.content();
         let (text, tone, actions) = (toast.text.clone(), toast.tone, toast.actions.clone());
+        let frame = ui::toast_frame("toast", tone, roles).child(text).children(
+            actions.into_iter().enumerate().map(|(index, action)| {
+                ui::small_button(
+                    ("toast-action", index),
+                    action.label(),
+                    ButtonKind::Default,
+                    roles,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run_toast_action(&action, window, cx);
+                }))
+            }),
+        );
         Some(
             div()
                 .absolute()
@@ -3268,28 +3256,7 @@ impl Workspace {
                 .flex()
                 .justify_center()
                 .px(px(24.))
-                .child(ui::lifted(
-                    ui::toast_frame("toast", tone, roles).child(text).children(
-                        actions.into_iter().enumerate().map(|(index, action)| {
-                            let id = ("toast-action", index);
-                            if takes_input {
-                                ui::small_button(id, action.label(), ButtonKind::Default, roles)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.run_toast_action(&action, window, cx);
-                                    }))
-                            } else {
-                                ui::small_button_at_rest(
-                                    id,
-                                    action.label(),
-                                    ButtonKind::Default,
-                                    roles,
-                                )
-                            }
-                        }),
-                    ),
-                    10.,
-                    progress,
-                ))
+                .child(ui::lifted(shown.cover(frame), 10., shown.progress()))
                 .into_any_element(),
         )
     }
@@ -3463,15 +3430,21 @@ fn save_as_target(chosen: &Path, text: &str) -> FileSaveResult {
     save_markdown_as(&target, text)
 }
 
-fn preferences_motion(panel: Entity<PreferencesPanel>, way: Way) -> AnyElement {
-    let panel = div()
-        .relative()
-        .size_full()
-        .child(panel)
-        .when(way.leaving, |this| {
-            this.child(ui::input_cover("preferences-cover"))
-        });
-    ui::slid(panel, 16., way.progress).into_any_element()
+/// The Library in its column, which opens to `progress` of its width.
+fn render_library_column(panel: impl IntoElement, progress: f32) -> AnyElement {
+    let column = div().h_full().flex_none().overflow_hidden().child(
+        div()
+            .w(px(library_panel::LIBRARY_WIDTH))
+            .h_full()
+            .child(panel),
+    );
+    ui::column_at(column, px(library_panel::LIBRARY_WIDTH), progress).into_any_element()
+}
+
+/// Preferences `progress` of the way in, covered while they leave.
+fn preferences_motion(shown: &ginga_gpui::Drawn<'_, Entity<PreferencesPanel>>) -> AnyElement {
+    let panel = shown.cover(div().size_full().child(shown.content().clone()));
+    ui::slid(panel, 16., shown.progress()).into_any_element()
 }
 
 pub(crate) fn column_row(content: impl IntoElement) -> Div {
@@ -3832,7 +3805,7 @@ impl Workspace {
 
     fn toggle_reading(&mut self, _: &ToggleReading, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open()
-            || self.preferences.is_some()
+            || self.preferences().is_some()
             || self.review_focus.is_some()
             || self.evals.read(cx).dialog().is_some()
             || !self.reading_toggle_allowed(window, cx)
@@ -3877,13 +3850,13 @@ impl Workspace {
         evals_shown: bool,
         evals_button: Option<EvalsButton>,
         roles: Roles,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let library = self
-            .library_way
-            .frame(window, cx)
-            .map(|shown| Way::of(&shown));
+        let library = self.library_way.frame(window, cx).map(|shown| {
+            let panel = shown.cover(div().size_full().child(self.library.clone()));
+            (ui::slid(panel, -16., shown.progress()), shown.progress())
+        });
         if !self.reading() {
             self.reading_view = None;
         }
@@ -3905,7 +3878,10 @@ impl Workspace {
             HistoryMode::Version { id } => self.render_compare(id, roles, cx).into_any_element(),
             HistoryMode::Full => self.render_full_history(roles, cx).into_any_element(),
         };
-        let placement = self.placement();
+        let (column, overlay) = match self.placement() {
+            Placement::Column => (library, None),
+            Placement::Overlay => (None, library),
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -3914,10 +3890,9 @@ impl Workspace {
             .flex()
             .flex_row()
             .child(self.render_rail(roles, cx))
-            .when_some(
-                library.filter(|_| placement == Placement::Column),
-                |this, way| this.child(self.render_library_column(way)),
-            )
+            .when_some(column, |this, (panel, progress)| {
+                this.child(render_library_column(panel, progress))
+            })
             .child(
                 div()
                     .flex_1()
@@ -3941,48 +3916,24 @@ impl Workspace {
                         this.child(self.render_missing_key(roles, cx))
                     }),
             )
-            .when_some(
-                library.filter(|_| placement == Placement::Overlay),
-                |this, way| {
-                    this.child(
-                        div()
-                            .id("library-overlay")
-                            .occlude()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(library_panel::RAIL_WIDTH))
-                            .w(px(library_panel::LIBRARY_WIDTH))
-                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                if this.library_open() && this.placement() == Placement::Overlay {
-                                    this.fold_library(cx);
-                                }
-                            }))
-                            .child(self.library_in(way)),
-                    )
-                },
-            )
-    }
-
-    fn render_library_column(&self, way: Way) -> AnyElement {
-        let column = div().h_full().flex_none().overflow_hidden().child(
-            div()
-                .w(px(library_panel::LIBRARY_WIDTH))
-                .h_full()
-                .child(self.library_in(way)),
-        );
-        ui::column_at(column, px(library_panel::LIBRARY_WIDTH), way.progress).into_any_element()
-    }
-
-    fn library_in(&self, way: Way) -> Div {
-        let panel = div()
-            .relative()
-            .size_full()
-            .child(self.library.clone())
-            .when(way.leaving, |this| {
-                this.child(ui::input_cover("library-cover"))
-            });
-        ui::slid(panel, -16., way.progress)
+            .when_some(overlay, |this, (panel, _)| {
+                this.child(
+                    div()
+                        .id("library-overlay")
+                        .occlude()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(library_panel::RAIL_WIDTH))
+                        .w(px(library_panel::LIBRARY_WIDTH))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            if this.library_open() && this.placement() == Placement::Overlay {
+                                this.fold_library(cx);
+                            }
+                        }))
+                        .child(panel),
+                )
+            })
     }
 
     fn render_header(&self, roles: Roles, cx: &mut Context<Self>) -> Div {
@@ -4078,7 +4029,7 @@ impl Workspace {
         &mut self,
         root: Stateful<Div>,
         roles: Roles,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let toast = self.render_toast(roles, window, cx);
@@ -4094,8 +4045,8 @@ impl Workspace {
         let preferences = self
             .preferences_way
             .frame(window, cx)
-            .map(|shown| (shown.content.clone(), Way::of(&shown)));
-        root.when_some(preferences, |this, (preferences, way)| {
+            .map(|shown| preferences_motion(&shown));
+        root.when_some(preferences, |this, preferences| {
             this.child(
                 div()
                     .absolute()
@@ -4105,13 +4056,13 @@ impl Workspace {
                     .w(px(PREFERENCES_WIDTH))
                     .max_w_full()
                     .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                        if !this.modal_open() && this.preferences.is_some() {
+                        if !this.modal_open() && this.preferences().is_some() {
                             this.close_preferences(cx);
                             this.focus_text(window, cx);
                             cx.notify();
                         }
                     }))
-                    .child(preferences_motion(preferences, way)),
+                    .child(preferences),
             )
         })
         .children(toast)
@@ -4125,13 +4076,7 @@ impl Workspace {
             this.child(self.render_leave(roles, cx))
         })
         .when_some(review, |this, (input, phase, progress)| {
-            this.child(self.render_review_popover(
-                &input,
-                ui::takes_input(phase),
-                progress,
-                roles,
-                cx,
-            ))
+            this.child(self.render_review_popover(&input, phase, progress, roles, cx))
         })
         .when(self.open_menu.is_some(), |this| {
             this.child(
@@ -4140,7 +4085,7 @@ impl Workspace {
             )
         })
         .when_some(menu, |this, (face, phase, progress)| {
-            this.child(self.render_menu(face, ui::takes_input(phase), progress, roles, cx))
+            this.child(self.render_menu(face, phase, progress, roles, cx))
         })
     }
 }

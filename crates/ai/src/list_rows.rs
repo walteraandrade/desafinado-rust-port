@@ -7,9 +7,7 @@
 //! shrinks on, from the same moment, so the two cancel out and the rows below
 //! keep to its bottom edge.
 
-use std::time::Duration;
-
-use ginga::{InOut, Phase, PresenceList, Transition};
+use ginga::{InOut, Phase, ShownItem, Transition};
 
 /// How the rows of a [`ListRows`] move.
 #[derive(Debug, Clone, Copy)]
@@ -48,12 +46,27 @@ pub struct ListRow<'a, K, T> {
     pub index: Option<usize>,
 }
 
-/// Rows of one height that arrive, leave and glide to their places.
+/// The places of rows of one height in a [`ginga::PresenceList`] that holds
+/// them, and how each row is drawn: the view keeps the list, on its clock,
+/// and this beside it.
 #[derive(Debug, Clone)]
-pub struct ListRows<K, T> {
-    rows: PresenceList<K, T>,
+pub struct ListRows<K> {
     keys: Vec<K>,
     height: f32,
+}
+
+/// The list presence a [`ListRows`] places its rows in: ginga's engine list
+/// at a given time, or a view's list on its clock.
+pub trait PresenceRows<K, T> {
+    /// Makes the list hold `items`, in that order, as `PresenceList::sync`.
+    fn sync(&mut self, items: Vec<(K, T)>, in_out: InOut);
+
+    /// Tells the list where its items are laid out, as `PresenceList::place_all`.
+    fn place_all(
+        &mut self,
+        place: impl FnMut(usize, &ShownItem<'_, K, T>) -> f32,
+        travel: Transition,
+    );
 }
 
 /// How high a row `height` high is drawn while it leaves, `progress` of it left.
@@ -62,73 +75,78 @@ pub fn leaving_height(height: f32, progress: f32) -> f32 {
     height * progress.clamp(0., 1.)
 }
 
-impl<K: PartialEq + Clone, T> ListRows<K, T> {
-    /// A list that holds `items` from the start: nothing arrives.
-    pub fn new(items: impl IntoIterator<Item = (K, T)>, height: f32, now: Duration) -> Self {
-        let mut list = Self {
-            rows: PresenceList::new(),
+impl<K: PartialEq + Clone> ListRows<K> {
+    /// No rows yet, each `height` high.
+    #[must_use]
+    pub fn new(height: f32) -> Self {
+        Self {
             keys: Vec::new(),
             height,
-        };
-        list.change(
-            items,
-            ListMotion {
-                in_out: InOut::INSTANT,
-                glide: Transition::Instant,
-            },
-            now,
-        );
-        list
+        }
     }
 
-    /// Makes the list hold `items`, in that order, from `now`. A row whose key
-    /// is new arrives, one whose key is gone leaves, and the rest glide to
+    /// Makes `list` hold `items`, in that order, with `motion`: a row whose
+    /// key is new arrives, one whose key is gone leaves, and the rest glide to
     /// their new places, or close up behind a row that leaves.
-    pub fn change(
+    pub fn change<T>(
         &mut self,
+        list: &mut impl PresenceRows<K, T>,
         items: impl IntoIterator<Item = (K, T)>,
-        motion: ListMotion,
-        now: Duration,
+        motion: &ListMotion,
     ) {
         let items: Vec<(K, T)> = items.into_iter().collect();
-        let removed = self
-            .keys
-            .iter()
-            .any(|key| !items.iter().any(|(item, _)| item == key));
-        self.keys = items.iter().map(|(key, _)| key.clone()).collect();
-        self.rows.sync(items, motion.in_out, now);
-        let transition = if removed {
+        let travel = self.travel(items.iter().map(|(key, _)| key), motion);
+        list.sync(items, motion.in_out);
+        list.place_all(self.places(), travel);
+    }
+
+    /// The list now holds `keys`, in that order. Answers how the rows travel
+    /// to their new places: they close up behind a row that leaves, or glide.
+    fn travel<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'a K>,
+        motion: &ListMotion,
+    ) -> Transition
+    where
+        K: 'a,
+    {
+        let keys: Vec<K> = keys.into_iter().cloned().collect();
+        let removed = self.keys.iter().any(|key| !keys.contains(key));
+        self.keys = keys;
+        if removed {
             motion.close_up()
         } else {
             motion.glide
-        };
-        let height = self.height;
-        let mut top = 0.;
-        self.rows.place_all(
-            |_, row| {
-                let at = top;
-                if row.phase != Phase::Exiting {
-                    top += height;
-                }
-                at
-            },
-            transition,
-            now,
-        );
+        }
     }
 
-    /// The rows to draw at `now`, in order, and whether any of them is still
-    /// on its way, so the view asks for another frame.
-    pub fn frame(&mut self, now: Duration) -> (Vec<ListRow<'_, K, T>>, bool) {
+    /// Where each row is laid out, for `place_all`: as if the leaving rows
+    /// were already gone.
+    fn places<T>(&self) -> impl FnMut(usize, &ShownItem<'_, K, T>) -> f32 + use<K, T> {
+        let height = self.height;
+        let mut top = 0.;
+        move |_, row| {
+            let at = top;
+            if row.phase != Phase::Exiting {
+                top += height;
+            }
+            at
+        }
+    }
+
+    /// The rows to draw, from the items the list hands out this frame: each
+    /// drawn from where it is laid out, below the leaving rows still
+    /// shrinking above it.
+    pub fn drawn<'a, T: 'a>(
+        &self,
+        items: impl IntoIterator<Item = ShownItem<'a, K, T>>,
+    ) -> Vec<ListRow<'a, K, T>> {
         let height = self.height;
         let mut leaving_above = 0.;
         let mut index = 0;
-        let mut moving = false;
-        let shown = self
-            .rows
-            .frame(now)
+        items
+            .into_iter()
             .map(|row| {
-                moving |= row.moving();
                 let offset = row.offset - leaving_above;
                 let (drawn, at) = if row.phase == Phase::Exiting {
                     let drawn = leaving_height(height, row.progress);
@@ -148,15 +166,16 @@ impl<K: PartialEq + Clone, T> ListRows<K, T> {
                     index: at,
                 }
             })
-            .collect();
-        (shown, moving)
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
-    use ginga::{Easing, Tween};
+    use ginga::{Easing, PresenceList, Tween};
 
     const ROW: f32 = 40.;
 
@@ -174,23 +193,60 @@ mod tests {
         }
     }
 
-    fn list(keys: &[&'static str]) -> ListRows<&'static str, ()> {
-        ListRows::new(keys.iter().map(|key| (*key, ())), ROW, ms(0))
+    /// The engine's list at one time.
+    struct At<'a>(&'a mut PresenceList<&'static str, ()>, Duration);
+
+    impl PresenceRows<&'static str, ()> for At<'_> {
+        fn sync(&mut self, items: Vec<(&'static str, ())>, in_out: InOut) {
+            self.0.sync(items, in_out, self.1);
+        }
+
+        fn place_all(
+            &mut self,
+            place: impl FnMut(usize, &ShownItem<'_, &'static str, ()>) -> f32,
+            travel: Transition,
+        ) {
+            self.0.place_all(place, travel, self.1);
+        }
     }
 
-    fn change(rows: &mut ListRows<&'static str, ()>, keys: &[&'static str], now: Duration) {
-        rows.change(keys.iter().map(|key| (*key, ())), linear(), now);
+    /// A view's list, kept as the GPUI one keeps it: the presence list with
+    /// its places beside it.
+    struct Rows {
+        list: PresenceList<&'static str, ()>,
+        rows: ListRows<&'static str>,
+    }
+
+    impl Rows {
+        fn change(&mut self, keys: &[&'static str], motion: ListMotion, now: Duration) {
+            let items = keys.iter().map(|key| (*key, ()));
+            self.rows
+                .change(&mut At(&mut self.list, now), items, &motion);
+        }
+
+        fn frame(&mut self, now: Duration) -> Vec<ListRow<'_, &'static str, ()>> {
+            self.rows.drawn(self.list.frame(now))
+        }
+    }
+
+    fn list(keys: &[&'static str]) -> Rows {
+        let mut rows = Rows {
+            list: PresenceList::new(),
+            rows: ListRows::new(ROW),
+        };
+        rows.change(keys, linear(), ms(0));
+        rows
+    }
+
+    fn change(rows: &mut Rows, keys: &[&'static str], now: Duration) {
+        rows.change(keys, linear(), now);
     }
 
     /// Each row's key, where it is drawn (laid out below the rows drawn above
     /// it, plus its offset) and how high.
-    fn drawn(
-        rows: &mut ListRows<&'static str, ()>,
-        now: Duration,
-    ) -> Vec<(&'static str, f32, f32)> {
+    fn drawn(rows: &mut Rows, now: Duration) -> Vec<(&'static str, f32, f32)> {
         let mut laid_out = 0.;
         rows.frame(now)
-            .0
             .into_iter()
             .map(|row| {
                 let top = laid_out + row.offset;
@@ -203,10 +259,9 @@ mod tests {
     #[test]
     fn the_first_fill_is_still() {
         let mut rows = list(&["a", "b"]);
-        let (shown, moving) = rows.frame(ms(0));
-        assert!(!moving);
+        assert!(rows.list.frame(ms(0)).all(|row| !row.moving()));
         assert!(
-            shown
+            rows.frame(ms(0))
                 .iter()
                 .all(|row| row.phase == Phase::Present && row.offset.abs() < 1e-6)
         );
@@ -236,8 +291,8 @@ mod tests {
     fn a_deleted_row_shrinks_on_the_list_s_way_out() {
         let mut rows = list(&["a", "b"]);
         change(&mut rows, &["b"], ms(1_000));
-        let (shown, moving) = rows.frame(ms(1_050));
-        assert!(moving);
+        assert!(rows.list.frame(ms(1_050)).any(|row| row.moving()));
+        let shown = rows.frame(ms(1_050));
         assert_eq!(shown[0].phase, Phase::Exiting);
         assert!((shown[0].height - ROW / 2.).abs() < 1e-3);
         assert_eq!(shown[0].index, None);
@@ -265,8 +320,7 @@ mod tests {
     fn a_new_row_arrives_and_the_rows_below_glide_down() {
         let mut rows = list(&["a", "c"]);
         change(&mut rows, &["a", "b", "c"], ms(1_000));
-        let (shown, _) = rows.frame(ms(1_000));
-        assert_eq!(shown[1].phase, Phase::Entering);
+        assert_eq!(rows.frame(ms(1_000))[1].phase, Phase::Entering);
         assert_eq!(drawn(&mut rows, ms(1_000))[2], ("c", ROW, ROW));
         assert_eq!(drawn(&mut rows, ms(1_100))[2], ("c", 2. * ROW, ROW));
     }
@@ -285,7 +339,7 @@ mod tests {
     fn with_no_motion_a_deleted_row_is_gone_at_once() {
         let mut rows = list(&["a", "b"]);
         rows.change(
-            [("b", ())],
+            &["b"],
             ListMotion {
                 in_out: InOut::INSTANT,
                 glide: Transition::Instant,
@@ -307,6 +361,28 @@ mod tests {
         assert!(
             (top_of(&before, "b") - top_of(&after, "b")).abs() < 1e-3,
             "{before:?} {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_glide_goes_on_smoothly_when_a_row_above_finishes_leaving() {
+        let mut rows = list(&["a", "b", "c", "d"]);
+        change(&mut rows, &["a", "c", "d"], ms(1_000));
+        change(&mut rows, &["d", "a", "c"], ms(1_050));
+        let top_of = |rows: &mut Rows, key, t| {
+            drawn(rows, ms(t))
+                .into_iter()
+                .find(|row| row.0 == key)
+                .unwrap()
+                .1
+        };
+        let before = top_of(&mut rows, "d", 1_099);
+        let after = top_of(&mut rows, "d", 1_101);
+        assert!((before - after).abs() < 2., "{before} then {after}");
+        assert!(after > 0.5, "still on its way: {after}");
+        assert_eq!(
+            drawn(&mut rows, ms(1_150)),
+            [("d", 0., ROW), ("a", ROW, ROW), ("c", 2. * ROW, ROW)]
         );
     }
 }
