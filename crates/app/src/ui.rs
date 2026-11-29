@@ -940,7 +940,7 @@ pub fn column_text_width() -> Pixels {
 pub const AI_CARET_FLAG_MAX_WIDTH: Pixels = px(240.);
 
 /// The flag over the AI caret: "AI", the instruction on one line, and the
-/// working dots at `dots`, their [`dot_levels`].
+/// working dots at `dots`, from [`WorkingDots`].
 pub fn ai_caret_flag(label: impl Into<SharedString>, roles: Roles, dots: [f32; 3]) -> Div {
     ai_flag(roles)
         .max_w(AI_CARET_FLAG_MAX_WIDTH)
@@ -1215,7 +1215,10 @@ pub enum Enter {
 /// `with_max_fps(30.)` was.
 const MOTION_LOOP_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 const DOTS_ROUND: std::time::Duration = std::time::Duration::from_millis(1200);
-const DOTS_STAGGER: f32 = 160. / 1200.;
+/// How far each working dot plays behind the one before.
+const DOTS_STAGGER: std::time::Duration = std::time::Duration::from_millis(160);
+/// Where in its round a working dot is full: 40% in.
+const DOT_PEAK: std::time::Duration = std::time::Duration::from_millis(480);
 
 /// A loop a view draws, which plays from its first stop each time it comes
 /// back: [`Looping::frame`] while it is drawn, [`Looping::away`] on a frame
@@ -1272,11 +1275,23 @@ fn gauge_stops() -> LoopStops {
     round_trip(1., 0.25, 1800, ginga_gpui::Easing::Custom(ease_in_out))
 }
 
-fn dots_stops() -> LoopStops {
+/// A working dot's opacity through its round, counted from its peak, so it
+/// rests full when the desktop asks for less motion: down to 0.35 and back
+/// up 480 ms later.
+fn dot_stops() -> [ginga_gpui::Stop<f32>; 3] {
+    let sine = ginga_gpui::Easing::InOutSine;
     [
-        ginga_gpui::Stop::new(std::time::Duration::ZERO, 0., ginga_gpui::Easing::Linear),
-        ginga_gpui::Stop::new(DOTS_ROUND, 1., ginga_gpui::Easing::Linear),
+        ginga_gpui::Stop::new(std::time::Duration::ZERO, 1., ginga_gpui::Easing::Linear),
+        ginga_gpui::Stop::new(DOTS_ROUND.saturating_sub(DOT_PEAK), 0.35, sine),
+        ginga_gpui::Stop::new(DOTS_ROUND, 1., sine),
     ]
+}
+
+/// How far behind the start of a round each working dot plays: the first
+/// starts on its way up, 480 ms before its peak, and each other one 160 ms
+/// after the one before.
+fn dot_lag(index: u32) -> std::time::Duration {
+    DOT_PEAK + DOTS_STAGGER * index
 }
 
 /// The opacity of a mark while the model works: down to 0.45 and back up,
@@ -1291,10 +1306,39 @@ pub fn gauge_breath() -> Looping<2> {
     looping(gauge_stops(), true)
 }
 
-/// Where the working dots are in their round, from 0 to 1, 1.2 s a round;
-/// [`dot_levels`] turns it into each dot's opacity.
-pub fn dots_round() -> Looping<2> {
-    looping(dots_stops(), false)
+/// The three working dots, 1.2 s a round, each 160 ms behind the one before.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkingDots {
+    dots: [Looping<3>; 3],
+}
+
+impl WorkingDots {
+    /// Each dot's opacity this frame, asking for the next one.
+    pub fn frame(&mut self, window: &Window, cx: &App) -> [f32; 3] {
+        self.dots.each_mut().map(|dot| dot.frame(window, cx))
+    }
+
+    /// The dots are not drawn this frame; they start over when they are again.
+    pub fn away(&mut self) {
+        for dot in &mut self.dots {
+            dot.away();
+        }
+    }
+}
+
+pub fn working_dots() -> WorkingDots {
+    let dot = |index| {
+        Looping::new(
+            ginga_gpui::Keyframes::new(dot_stops())
+                .expect("three stops in order from zero")
+                .forever()
+                .behind(dot_lag(index))
+                .at_most_every(MOTION_LOOP_FRAME),
+        )
+    };
+    WorkingDots {
+        dots: [dot(0), dot(1), dot(2)],
+    }
 }
 
 pub fn enter<E: Styled + IntoElement + 'static>(
@@ -1661,25 +1705,6 @@ fn dots(color: Hsla, levels: [f32; 3]) -> Div {
             .into_iter()
             .map(move |level| div().size(px(3.)).bg(color).opacity(level)),
     )
-}
-
-/// The three working dots' opacities at `round`, where a [`dots_round`] is:
-/// each dot rises and falls 160 ms after the one before. Still, they are full.
-pub fn dot_levels(round: f32, still: bool) -> [f32; 3] {
-    if still {
-        return [1.; 3];
-    }
-    [0., 1., 2.].map(|index| dot_opacity((round - DOTS_STAGGER * index).rem_euclid(1.)))
-}
-
-pub fn dot_opacity(phase: f32) -> f32 {
-    let sine = ginga_gpui::Easing::InOutSine;
-    let level = if phase < 0.4 {
-        sine.at(phase / 0.4)
-    } else {
-        sine.at((1. - phase) / 0.6)
-    };
-    0.35 + 0.65 * level
 }
 
 /// What a caret quad is painted with: the accent, or the canvas that hides
@@ -2064,10 +2089,10 @@ mod tests {
         CaretInk, CaretSpot, SPELL_DOT, bytes_on_screen, caret_quads, dotted_line, word_spans,
     };
     use super::{
-        Enter, cascade_delay, dot_levels, dot_opacity, enter_looks, enter_offset, grow_way,
-        lift_at, look_at, panel_in_out, takes_input,
+        Enter, cascade_delay, dot_lag, dot_stops, enter_looks, enter_offset, grow_way, lift_at,
+        look_at, panel_in_out, takes_input,
     };
-    use super::{breath_stops, dots_stops, gauge_stops};
+    use super::{breath_stops, gauge_stops};
     use desafinado_features::caret::{CaretSettings, CaretShape};
     use gpui_kit::{point, px};
 
@@ -2249,27 +2274,56 @@ mod tests {
         assert!((gauge.sample(ms(1800)).value - 0.25).abs() < 1e-5);
         assert!((gauge.sample(ms(900)).value - 0.625).abs() < 1e-3);
         assert!((gauge.sample(ms(450)).value - (1. - 0.75 * 0.125)).abs() < 1e-3);
-        let dots = Keyframes::new(dots_stops()).unwrap().forever();
-        assert!((dots.sample(ms(300)).value - 0.25).abs() < 1e-5);
-        assert!((dots.sample(ms(1500)).value - 0.25).abs() < 1e-5);
+    }
+
+    /// A working dot's opacity `phase` into its round, as the dots were drawn
+    /// before they moved onto ginga: up to full at 40% on a sine, then down.
+    fn dot_before(phase: f32) -> f32 {
+        let sine = ginga_gpui::Easing::InOutSine;
+        let level = if phase < 0.4 {
+            sine.at(phase / 0.4)
+        } else {
+            sine.at((1. - phase) / 0.6)
+        };
+        0.35 + 0.65 * level
+    }
+
+    fn dot(index: u32) -> ginga_gpui::ginga::Keyframes<f32, 3> {
+        ginga_gpui::ginga::Keyframes::new(dot_stops())
+            .unwrap()
+            .forever()
+            .behind(dot_lag(index))
     }
 
     #[test]
-    fn each_dot_rises_a_little_after_the_one_before() {
-        let [first, second, third] = dot_levels(0.4, false);
-        assert!((first - 1.).abs() < 1e-5);
-        assert!(second < first && third < second);
-        let later = dot_levels(0.4 + 160. / 1200., false);
-        assert!((later[1] - 1.).abs() < 1e-5);
-        assert_eq!(dot_levels(0.4, true), [1.; 3]);
+    fn the_working_dots_keep_their_curve_and_their_160_ms_stagger() {
+        let ms = std::time::Duration::from_millis;
+        for t in (0..2_400u16).step_by(10) {
+            for index in 0..3u16 {
+                let phase = (f32::from(t) / 1200. - f32::from(index) * 160. / 1200.).rem_euclid(1.);
+                let now = dot(index.into()).sample(ms(t.into())).value;
+                assert!(
+                    (now - dot_before(phase)).abs() < 1e-3,
+                    "dot {index} at {t} ms: {now}, was {}",
+                    dot_before(phase)
+                );
+            }
+        }
     }
 
     #[test]
-    fn a_dot_is_faint_at_the_ends_and_full_at_forty_percent() {
-        assert!((dot_opacity(0.) - 0.35).abs() < 1e-5);
-        assert!((dot_opacity(0.4) - 1.).abs() < 1e-5);
-        assert!((dot_opacity(1.) - 0.35).abs() < 1e-5);
-        assert!(dot_opacity(0.7) > 0.35 && dot_opacity(0.7) < 1.);
+    fn each_dot_is_full_160_ms_after_the_one_before_and_faint_between() {
+        let ms = std::time::Duration::from_millis;
+        for (index, peak) in [(0, 480), (1, 640), (2, 800)] {
+            assert!((dot(index).sample(ms(peak)).value - 1.).abs() < 1e-5);
+            assert!((dot(index).sample(ms(peak + 720)).value - 0.35).abs() < 1e-5);
+        }
+        assert!((dot(0).sample(ms(0)).value - 0.35).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_working_dots_rest_full_without_motion() {
+        assert!((0..3).all(|index| (dot(index).rest() - 1.).abs() < 1e-6));
     }
 
     #[test]
