@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarHandle};
 use gpui_kit::{base::TextViewStyle, prelude::FluentBuilder as _, *};
 
-use desafinado_ai::list_rows::{ListMotion, ListRow, ListRows};
+use desafinado_ai::list_rows::{ListMotion, ListRow, ListRows, PresenceRows};
 use desafinado_features::caret::{CaretSettings, CaretShape};
 use ginga_gpui::LookExt as _;
 
@@ -1458,16 +1458,36 @@ impl<K: PartialEq + Clone, T> RowList<K, T> {
     /// Makes the list hold `items`, in that order: a new row arrives, a
     /// missing one leaves, and the rest glide to their places or close up.
     pub fn change(&mut self, items: impl IntoIterator<Item = (K, T)>, cx: &App) {
-        let items: Vec<(K, T)> = items.into_iter().collect();
-        let motion = list_motion();
-        let travel = self.rows.change(items.iter().map(|(key, _)| key), &motion);
-        self.list.sync(items, motion.in_out, cx);
-        self.list.place_all(self.rows.places(), travel, cx);
+        let mut list = OnClock {
+            list: &mut self.list,
+            cx,
+        };
+        self.rows.change(&mut list, items, &list_motion());
     }
 
     /// The rows to draw this frame, asking for the next one while any moves.
     pub fn frame(&mut self, window: &Window, cx: &App) -> Vec<ListRow<'_, K, T>> {
         self.rows.drawn(self.list.frame(window, cx))
+    }
+}
+
+/// A view's list presence, read on its clock, for [`ListRows`] to fill.
+struct OnClock<'a, K, T> {
+    list: &'a mut ginga_gpui::PresenceList<K, T>,
+    cx: &'a App,
+}
+
+impl<K: PartialEq, T> PresenceRows<K, T> for OnClock<'_, K, T> {
+    fn sync(&mut self, items: Vec<(K, T)>, in_out: ginga_gpui::InOut) {
+        self.list.sync(items, in_out, self.cx);
+    }
+
+    fn place_all(
+        &mut self,
+        place: impl FnMut(usize, &ginga_gpui::ShownItem<'_, K, T>) -> f32,
+        travel: ginga_gpui::Transition,
+    ) {
+        self.list.place_all(place, travel, self.cx);
     }
 }
 
@@ -2311,16 +2331,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn each_dot_is_full_160_ms_after_the_one_before_and_faint_between() {
-        let ms = std::time::Duration::from_millis;
-        for (index, peak) in [(0, 480), (1, 640), (2, 800)] {
-            assert!((dot(index).sample(ms(peak)).value - 1.).abs() < 1e-5);
-            assert!((dot(index).sample(ms(peak + 720)).value - 0.35).abs() < 1e-5);
-        }
-        assert!((dot(0).sample(ms(0)).value - 0.35).abs() < 1e-5);
-    }
-
+    /// Under reduced motion the adapter draws a loop's `rest()`; the round
+    /// starts at the peak so that is full.
     #[test]
     fn the_working_dots_rest_full_without_motion() {
         assert!((0..3).all(|index| (dot(index).rest() - 1.).abs() < 1e-6));

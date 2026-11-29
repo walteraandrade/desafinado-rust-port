@@ -55,6 +55,20 @@ pub struct ListRows<K> {
     height: f32,
 }
 
+/// The list presence a [`ListRows`] places its rows in: ginga's engine list
+/// at a given time, or a view's list on its clock.
+pub trait PresenceRows<K, T> {
+    /// Makes the list hold `items`, in that order, as `PresenceList::sync`.
+    fn sync(&mut self, items: Vec<(K, T)>, in_out: InOut);
+
+    /// Tells the list where its items are laid out, as `PresenceList::place_all`.
+    fn place_all(
+        &mut self,
+        place: impl FnMut(usize, &ShownItem<'_, K, T>) -> f32,
+        travel: Transition,
+    );
+}
+
 /// How high a row `height` high is drawn while it leaves, `progress` of it left.
 #[must_use]
 pub fn leaving_height(height: f32, progress: f32) -> f32 {
@@ -71,9 +85,24 @@ impl<K: PartialEq + Clone> ListRows<K> {
         }
     }
 
+    /// Makes `list` hold `items`, in that order, with `motion`: a row whose
+    /// key is new arrives, one whose key is gone leaves, and the rest glide to
+    /// their new places, or close up behind a row that leaves.
+    pub fn change<T>(
+        &mut self,
+        list: &mut impl PresenceRows<K, T>,
+        items: impl IntoIterator<Item = (K, T)>,
+        motion: &ListMotion,
+    ) {
+        let items: Vec<(K, T)> = items.into_iter().collect();
+        let travel = self.travel(items.iter().map(|(key, _)| key), motion);
+        list.sync(items, motion.in_out);
+        list.place_all(self.places(), travel);
+    }
+
     /// The list now holds `keys`, in that order. Answers how the rows travel
     /// to their new places: they close up behind a row that leaves, or glide.
-    pub fn change<'a>(
+    fn travel<'a>(
         &mut self,
         keys: impl IntoIterator<Item = &'a K>,
         motion: &ListMotion,
@@ -93,7 +122,7 @@ impl<K: PartialEq + Clone> ListRows<K> {
 
     /// Where each row is laid out, for `place_all`: as if the leaving rows
     /// were already gone.
-    pub fn places<T>(&self) -> impl FnMut(usize, &ShownItem<'_, K, T>) -> f32 + use<K, T> {
+    fn places<T>(&self) -> impl FnMut(usize, &ShownItem<'_, K, T>) -> f32 + use<K, T> {
         let height = self.height;
         let mut top = 0.;
         move |_, row| {
@@ -164,6 +193,23 @@ mod tests {
         }
     }
 
+    /// The engine's list at one time.
+    struct At<'a>(&'a mut PresenceList<&'static str, ()>, Duration);
+
+    impl PresenceRows<&'static str, ()> for At<'_> {
+        fn sync(&mut self, items: Vec<(&'static str, ())>, in_out: InOut) {
+            self.0.sync(items, in_out, self.1);
+        }
+
+        fn place_all(
+            &mut self,
+            place: impl FnMut(usize, &ShownItem<'_, &'static str, ()>) -> f32,
+            travel: Transition,
+        ) {
+            self.0.place_all(place, travel, self.1);
+        }
+    }
+
     /// A view's list, kept as the GPUI one keeps it: the presence list with
     /// its places beside it.
     struct Rows {
@@ -173,10 +219,9 @@ mod tests {
 
     impl Rows {
         fn change(&mut self, keys: &[&'static str], motion: ListMotion, now: Duration) {
-            let travel = self.rows.change(keys, &motion);
-            self.list
-                .sync(keys.iter().map(|key| (*key, ())), motion.in_out, now);
-            self.list.place_all(self.rows.places(), travel, now);
+            let items = keys.iter().map(|key| (*key, ()));
+            self.rows
+                .change(&mut At(&mut self.list, now), items, &motion);
         }
 
         fn frame(&mut self, now: Duration) -> Vec<ListRow<'_, &'static str, ()>> {
