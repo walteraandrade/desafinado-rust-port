@@ -12,7 +12,7 @@ use ropey::Rope;
 use super::fold_map::FoldMap;
 use super::folding::FoldRange;
 pub use super::text_wrapper::WrappingIndent;
-use super::text_wrapper::{LineItem, WrapDisplayPoint};
+use super::text_wrapper::{LineItem, WrapDisplayPoint, WrapJob, WrappedLines};
 use super::wrap_map::WrapMap;
 use super::{BufferPoint, DisplayPoint};
 use crate::input::Point as TreeSitterPoint;
@@ -370,6 +370,27 @@ impl DisplayMap {
             self.rebuild_fold_projection();
         }
         covered
+    }
+
+    /// Estimated lines in `rows` to wrap off the UI thread, up to about `max_bytes` of text, and
+    /// the buffer line to go on from. `None` when there are none, or they must be wrapped here
+    /// (`refine_lines`).
+    pub(crate) fn wrap_job(
+        &self,
+        rows: Range<usize>,
+        max_bytes: usize,
+        text_system: &std::sync::Arc<gpui::TextSystem>,
+    ) -> Option<(WrapJob, usize)> {
+        self.wrap_map.wrap_job(rows, max_bytes, text_system)
+    }
+
+    /// Takes the lines of a finished [`WrapJob`] that are still current. Returns the buffer lines
+    /// it went through; their rows and the rows after them changed.
+    pub(crate) fn apply_wrapped(&mut self, done: WrappedLines) -> Option<Range<usize>> {
+        let covered = self.wrap_map.apply_wrapped(done)?;
+        self.fold_map.mark_dirty();
+        self.rebuild_fold_projection();
+        Some(covered)
     }
 
     /// How many times the fold projection was rebuilt.

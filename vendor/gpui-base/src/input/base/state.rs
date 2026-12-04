@@ -39,6 +39,7 @@ use super::{
 };
 use crate::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
 use crate::input::blink_cursor::CURSOR_WIDTH;
+use crate::input::display_map::{WrapJob, WrappedLines};
 use crate::input::movement::MoveDirection;
 use crate::input::{
     InputEdit, InputExtras as _, Position, RopeExt as _, element::RIGHT_MARGIN, layout::LastLayout,
@@ -769,6 +770,12 @@ enum PendingScroll {
 /// frames and input.
 const WRAP_SLICE: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// About how much text one background job of that wrapping shapes.
+const WRAP_JOB_BYTES: usize = 32 * 1024;
+
+/// How many background jobs of that wrapping run at once.
+const WRAP_JOBS: usize = 3;
+
 impl<M: InputModeKind> InputBaseState<M> {
     /// The buffer line at the top of the viewport.
     fn viewport_top_line(&self, line_height: Pixels) -> usize {
@@ -821,10 +828,21 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.display_map.has_estimated_rows() {
             return None;
         }
+        self.keeping_the_viewport(line_height, |map| map.refine_ranges(lines, deadline, cx))
+    }
+
+    /// Runs `exact`, which makes estimated rows exact, and moves the scroll offset by the rows
+    /// that lines above the viewport gained or lost, so the text on screen stays where it is.
+    /// The scroll size follows the rows.
+    fn keeping_the_viewport(
+        &mut self,
+        line_height: Pixels,
+        exact: impl FnOnce(&mut DisplayMap) -> Option<Range<usize>>,
+    ) -> Option<Range<usize>> {
         let anchor = self.viewport_top_line(line_height);
         let before = self.display_map.buffer_line_to_display_row(anchor);
         let rows_before = self.display_map.display_row_count();
-        let refined = self.display_map.refine_ranges(lines, deadline, cx)?;
+        let refined = exact(&mut self.display_map)?;
         let after = self.display_map.buffer_line_to_display_row(anchor);
         let rows_after = self.display_map.display_row_count();
         self.scroll_size.height = (self.scroll_size.height
@@ -947,27 +965,94 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
-    /// Starts wrapping the rest of the estimated lines in slices between frames, if that is not
-    /// going on already.
+    /// Starts wrapping the rest of the estimated lines, if that is not going on already: on
+    /// background threads, a few jobs at a time, or in slices between frames when the lines
+    /// cannot be wrapped off this thread.
     pub(super) fn start_wrap_refinement(&mut self, cx: &mut Context<Self>) {
         if self.wrap_refinement.is_some() || !self.display_map.has_estimated_rows() {
             return;
         }
         self.wrap_refinement = Some(cx.spawn(async move |this, cx| {
             loop {
-                let more = this
-                    .update(cx, |state, cx| state.refine_wrap_slice(cx))
-                    .unwrap_or(false);
+                let jobs = this
+                    .update(cx, |state, cx| state.wrap_jobs(cx))
+                    .ok()
+                    .flatten();
+                let more = if let Some(jobs) = jobs {
+                    let tasks: Vec<_> = jobs
+                        .into_iter()
+                        .map(|job| cx.background_spawn(async move { job.run() }))
+                        .collect();
+                    let mut done = Vec::with_capacity(tasks.len());
+                    for task in tasks {
+                        done.push(task.await);
+                    }
+                    this.update(cx, |state, cx| state.take_wrapped(done, cx))
+                        .unwrap_or(false)
+                } else {
+                    let more = this
+                        .update(cx, |state, cx| state.refine_wrap_slice(cx))
+                        .unwrap_or(false);
+                    if more {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1))
+                            .await;
+                    }
+                    more
+                };
                 if !more {
                     break;
                 }
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(1))
-                    .await;
             }
             this.update(cx, |state, _| state.wrap_refinement = None)
                 .ok();
         }));
+    }
+
+    /// Jobs for the next estimated lines: after the viewport first, then before it. `None` when
+    /// there are none, or they must be wrapped here.
+    fn wrap_jobs(&self, cx: &App) -> Option<Vec<WrapJob>> {
+        let line_height = self.last_layout.as_ref()?.line_height;
+        let lines = self.display_map.buffer_line_count();
+        let top = self.viewport_top_line(line_height);
+        let text_system = cx.text_system().clone();
+        let mut jobs = Vec::new();
+        for range in [top..lines, 0..top] {
+            let mut from = range.start;
+            while jobs.len() < WRAP_JOBS && from < range.end {
+                let Some((job, next)) =
+                    self.display_map
+                        .wrap_job(from..range.end, WRAP_JOB_BYTES, &text_system)
+                else {
+                    break;
+                };
+                jobs.push(job);
+                from = next;
+            }
+        }
+        (!jobs.is_empty()).then_some(jobs)
+    }
+
+    /// Takes the lines that finished jobs wrapped. Whether estimated lines remain.
+    fn take_wrapped(&mut self, done: Vec<WrappedLines>, cx: &mut Context<Self>) -> bool {
+        let Some(line_height) = self.last_layout.as_ref().map(|layout| layout.line_height) else {
+            return self.display_map.has_estimated_rows();
+        };
+        for lines in done {
+            self.keeping_the_viewport(line_height, |map| map.apply_wrapped(lines));
+        }
+        self.notify_wrap_progress(cx)
+    }
+
+    /// Redraws now and then while lines are being wrapped, and once at the end. Whether
+    /// estimated lines remain.
+    fn notify_wrap_progress(&mut self, cx: &mut Context<Self>) -> bool {
+        let more = self.display_map.has_estimated_rows();
+        if !more || self.last_wrap_notify.elapsed() > std::time::Duration::from_millis(200) {
+            self.last_wrap_notify = std::time::Instant::now();
+            cx.notify();
+        }
+        more
     }
 
     /// One slice of `start_wrap_refinement`: the lines after the viewport first, then the ones
@@ -985,12 +1070,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         {
             self.refine_wrap(0..top, Some(deadline), line_height, cx);
         }
-        let more = self.display_map.has_estimated_rows();
-        if !more || self.last_wrap_notify.elapsed() > std::time::Duration::from_millis(200) {
-            self.last_wrap_notify = std::time::Instant::now();
-            cx.notify();
-        }
-        more
+        self.notify_wrap_progress(cx)
     }
 
     #[doc(hidden)]

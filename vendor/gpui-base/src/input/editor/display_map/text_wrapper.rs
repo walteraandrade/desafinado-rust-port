@@ -1,8 +1,10 @@
 use super::inline_line::InputLine;
+mod background;
 #[cfg(test)]
 mod fast_search_tests;
 #[cfg(test)]
 mod incremental_tests;
+pub(crate) use background::{WrapJob, WrappedLines};
 mod measurements;
 #[cfg(test)]
 mod progressive_tests;
@@ -204,6 +206,30 @@ fn measured_wrap_hinted(
     measure: impl FnMut(&str) -> Pixels,
 ) -> MeasuredWrap {
     measured_wrap_resumable(text, width, wrapping_indent, hint, None, measure).0
+}
+
+/// The width `text` is drawn at: shaped in `font`, with tabs expanded to `tab_stop`.
+fn native_width(
+    text_system: &gpui::WindowTextSystem,
+    text: &str,
+    font: &Font,
+    font_size: Pixels,
+    tab_stop: Pixels,
+) -> Pixels {
+    let layout = text_system.layout_line(
+        text,
+        font_size,
+        &[gpui::TextRun {
+            len: text.len(),
+            font: font.clone(),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }],
+        None,
+    );
+    expanded_width(&layout, text, tab_stop)
 }
 
 /// Where to restart wrapping a line after an edit, and which old breaks to compare against.
@@ -869,20 +895,7 @@ impl TextWrapper {
             if fragments.is_empty() {
                 let measure = |text: &str| {
                     measurements.borrow_mut().measure(text, || {
-                        let layout = text_system.layout_line(
-                            text,
-                            font_size,
-                            &[gpui::TextRun {
-                                len: text.len(),
-                                font: font.clone(),
-                                color: gpui::black(),
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            }],
-                            None,
-                        );
-                        expanded_width(&layout, text, tab_stop)
+                        native_width(&text_system, text, &font, font_size, tab_stop)
                     })
                 };
                 return match prior {
