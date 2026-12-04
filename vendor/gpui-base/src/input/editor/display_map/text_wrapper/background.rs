@@ -233,11 +233,20 @@ mod tests {
         let mut partial = progressive(&text, &[100..130]);
         let mut from = 0;
         let mut jobs = 0;
+        let estimated: Vec<usize> = (0..partial.lines_count())
+            .filter(|row| partial.line(*row).unwrap().estimated)
+            .collect();
+        let mut covered = Vec::new();
         while let Some((job, next)) = job(&partial, from..usize::MAX, 600) {
             from = next;
             jobs += 1;
-            partial.apply_wrapped(wrapped(job));
+            covered.push(partial.apply_wrapped(wrapped(job)).unwrap());
         }
+        assert!(
+            estimated
+                .iter()
+                .all(|row| covered.iter().any(|range| range.contains(row)))
+        );
         assert!(jobs > 1, "the lines are split into several jobs");
         assert!(!partial.has_estimated());
         assert_eq!(rows(&partial), rows(&full));
@@ -260,7 +269,11 @@ mod tests {
         assert!((5..first).all(|row| !partial.line(row).unwrap().estimated));
         assert!(partial.line(first).unwrap().estimated && first >= 5);
         assert_eq!(next, job.lines.last().unwrap().0 + 1);
-        assert!(job.lines.iter().map(|(_, text)| text.len()).sum::<usize>() < 400 + 200);
+        let all_but_last: usize = job.lines[..job.lines.len() - 1]
+            .iter()
+            .map(|(_, text)| text.len().max(1))
+            .sum();
+        assert!(all_but_last < 400);
     }
 
     #[test]
@@ -343,6 +356,51 @@ mod tests {
         partial.wrap_width = Some(gpui::px(57.));
         assert!(partial.apply_wrapped(wrapped(job)).is_none());
         assert!(partial.has_estimated());
+    }
+
+    #[test]
+    fn a_job_finished_after_inline_widths_appeared_is_dropped() {
+        let text = document(40);
+        let mut partial = progressive(&text, &[0..1]);
+        let (job, _) = job(&partial, 0..40, usize::MAX).unwrap();
+        partial.inline_metrics = std::rc::Rc::from([(0..1, gpui::px(5.))]);
+        assert!(partial.apply_wrapped(wrapped(job)).is_none());
+        assert!(partial.has_estimated());
+    }
+
+    #[test]
+    fn continuation_rows_without_indent_keep_the_wrapping_on_this_thread() {
+        let text = document(40);
+        let mut partial = progressive(&text, &[0..1]);
+        partial.wrapping_indent = WrappingIndent::None;
+        assert!(job(&partial, 0..40, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn a_job_for_lines_since_deleted_takes_only_the_lines_left() {
+        let text = document(120);
+        let mut partial = progressive(&text, &[0..1]);
+        let (job, _) = job(&partial, 0..120, usize::MAX).unwrap();
+        let cut = text.line_start_offset(100) - 1;
+        let mut edited = text.clone();
+        edited.remove(cut..text.len());
+        partial.update_lines(
+            &edited,
+            &(cut..text.len()),
+            &Rope::new(),
+            false,
+            Some(&[0..1]),
+            &mut fake_wrap,
+        );
+        partial.apply_wrapped(wrapped(job));
+        let full = exact(&edited);
+        assert_eq!(partial.lines_count(), full.lines_count());
+        for line in 0..partial.lines_count() {
+            let item = partial.line(line).unwrap();
+            if !item.estimated {
+                assert_eq!(item.wrapped_lines, full.line(line).unwrap().wrapped_lines);
+            }
+        }
     }
 
     #[test]

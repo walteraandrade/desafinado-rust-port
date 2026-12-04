@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use super::{Issue, IssueKind, SpellerError, offered, words};
 
-const AFF: &[u8] = include_bytes!("../../dictionaries/pt_BR.aff.gz");
-const DIC: &[u8] = include_bytes!("../../dictionaries/pt_BR.dic.gz");
+pub(super) const AFF: &[u8] = include_bytes!("../../dictionaries/pt_BR.aff.gz");
+pub(super) const DIC: &[u8] = include_bytes!("../../dictionaries/pt_BR.dic.gz");
 const MESSAGE: &str = "Not in the Portuguese dictionary.";
 
 pub struct Portuguese {
