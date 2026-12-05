@@ -6,10 +6,10 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, LazyLock, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use desafinado_ai::editor::popover_place::{
@@ -22,6 +22,7 @@ use desafinado_core::{
 use desafinado_features::spelling::{
     Issue, IssueKind, Speller,
     document::{self, Checked, WORDBOOK_FILE_NAME, Wordbook},
+    memo::{IssueMemo, MEMO_FILE_NAME, recall_or_check},
     pass::{self, Outcome, Plan, Update},
     settings::{MenuKey, Press, SPELLING_FILE_NAME, SpellSettings},
     worker::Worker,
@@ -66,6 +67,14 @@ const WARM_UP_AFTER: Duration = Duration::from_secs(1);
 /// A made-up word that no English word is within three edits of, so checking it builds the
 /// widest fuzzy-search table Harper uses before a real word needs it.
 const WARM_UP_WORD: &str = "Qzxqzxqzxqzx";
+/// Where the issues of Blocks checked in earlier sessions are kept; set by [`init`].
+static MEMO_FILE: OnceLock<PathBuf> = OnceLock::new();
+/// The issues of every Block text checked, in this session or an earlier one.
+static MEMO: LazyLock<Mutex<IssueMemo>> = LazyLock::new(|| Mutex::new(load_memo()));
+/// When the memo was last saved: a check saves it at most this often, and quitting saves the
+/// rest ([`flush_memo`]).
+static MEMO_SAVED: Mutex<Option<Instant>> = Mutex::new(None);
+const SAVE_MEMO_EVERY: Duration = Duration::from_secs(5);
 static SPELLER_FAILURE_SHOWN: AtomicBool = AtomicBool::new(false);
 static EMPTY_WORDBOOK: LazyLock<Arc<Wordbook>> = LazyLock::new(Arc::default);
 /// The latest save of the dictionary of added words, and the lock that keeps saves in order.
@@ -89,6 +98,7 @@ pub struct SpellChoice {
 impl Global for SpellChoice {}
 
 pub fn init(user_data: &Path, cx: &mut App) {
+    MEMO_FILE.get_or_init(|| user_data.join(MEMO_FILE_NAME));
     let file = user_data.join(SPELLING_FILE_NAME);
     let settings = match std::fs::read_to_string(&file) {
         Ok(text) => SpellSettings::parse(&text).log_warn().unwrap_or_default(),
@@ -130,36 +140,97 @@ pub fn preload(cx: &App) {
         return;
     }
     cx.background_spawn(async {
+        LazyLock::force(&MEMO);
         LazyLock::force(&SPELLER);
     })
     .detach();
 }
 
-fn warm_up() {
-    perf_span!("spelling.warm_up");
-    if let Some(speller) = SPELLER.as_ref() {
-        lock(speller).check(WARM_UP_WORD);
+fn load_memo() -> IssueMemo {
+    perf_span!("spelling.load_memo");
+    let Some(file) = MEMO_FILE.get() else {
+        return IssueMemo::default();
+    };
+    match std::fs::read_to_string(file) {
+        Ok(text) => IssueMemo::parse(&text).log_warn().unwrap_or_default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => IssueMemo::default(),
+        Err(error) => {
+            log::warn!("The spelling memo could not be read: {error}");
+            IssueMemo::default()
+        }
     }
 }
 
-fn lock(speller: &Mutex<Speller>) -> std::sync::MutexGuard<'_, Speller> {
-    speller
+/// Saves what the checks added to the memo, unless it was saved a moment ago. Runs off the UI
+/// thread; a memo left unsaved only costs checking those Blocks again in a later session.
+fn save_memo() {
+    let mut saved = locked(&MEMO_SAVED);
+    if saved.is_some_and(|at| at.elapsed() < SAVE_MEMO_EVERY) {
+        return;
+    }
+    write_memo();
+    *saved = Some(Instant::now());
+}
+
+/// Saves what the memo gained since its last save, if it was loaded. For quitting.
+pub fn flush_memo() {
+    if LazyLock::get(&MEMO).is_some() {
+        let _saved = locked(&MEMO_SAVED);
+        write_memo();
+    }
+}
+
+fn write_memo() {
+    let Some(file) = MEMO_FILE.get() else {
+        return;
+    };
+    let Some(snapshot) = locked(&MEMO).take_changes() else {
+        return;
+    };
+    perf_span!("spelling.save_memo");
+    if let Some(text) = snapshot.to_json().log_warn() {
+        write_atomic_unconditionally(file, &text).log_warn();
+    }
+}
+
+fn warm_up() {
+    perf_span!("spelling.warm_up");
+    if let Some(speller) = SPELLER.as_ref() {
+        locked(speller).check(WARM_UP_WORD);
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Checks a chunk of Blocks on the spelling thread, or here when that thread could not start.
-/// A chunk whose check failed counts as checked with no issues, so it is not tried again on
-/// every pass; the failure is logged.
-fn check_chunk(speller: &'static Mutex<Speller>, chunk: Vec<String>) -> Vec<(String, Vec<Issue>)> {
-    let Some(worker) = WORKER.as_ref() else {
-        return pass::check_chunk(&mut lock(speller), chunk);
-    };
-    let texts = chunk.clone();
-    worker
-        .run(move || pass::check_chunk(&mut lock(speller), chunk))
-        .log_err()
-        .unwrap_or_else(|| texts.into_iter().map(|text| (text, Vec::new())).collect())
+/// The issues of a chunk of Blocks: from the memo for the texts checked before, and from the
+/// speller for the rest. The speller loads only for the first text the memo does not have;
+/// `no_speller` is set when it could not.
+fn check_chunk(chunk: Vec<String>, no_speller: &AtomicBool) -> Vec<(String, Vec<Issue>)> {
+    recall_or_check(&MEMO, chunk, |missing| {
+        let Some(speller) = SPELLER.as_ref() else {
+            no_speller.store(true, Ordering::Relaxed);
+            return None;
+        };
+        speller_check(speller, missing)
+    })
+}
+
+/// Checks Blocks on the spelling thread, or here when that thread could not start; `None` when
+/// the check failed, which is logged.
+fn speller_check(
+    speller: &'static Mutex<Speller>,
+    chunk: Vec<String>,
+) -> Option<Vec<(String, Vec<Issue>)>> {
+    match WORKER.as_ref() {
+        None => Some(pass::check_chunk(&mut locked(speller), chunk)),
+        Some(worker) => worker
+            .run(move || pass::check_chunk(&mut locked(speller), chunk))
+            .log_err(),
+    }
 }
 
 pub fn settings(cx: &App) -> SpellSettings {
@@ -288,9 +359,7 @@ fn check_document(
     publish: &(dyn Fn(Update) + Sync),
 ) -> Finished {
     perf_span!("spelling.check_document");
-    let Some(speller) = SPELLER.as_ref() else {
-        return Finished::NoSpeller;
-    };
+    let no_speller = AtomicBool::new(false);
     let blocks: Vec<(usize, String)> = extract_blocks(text)
         .into_iter()
         .filter(|block| checkable(block.kind))
@@ -305,10 +374,14 @@ fn check_document(
     match pass::run(
         &blocks,
         checked,
-        &|chunk| check_chunk(speller, chunk),
+        &|chunk| check_chunk(chunk, &no_speller),
         &plan,
     ) {
-        Outcome::Complete => Finished::Complete,
+        _ if no_speller.load(Ordering::Relaxed) => Finished::NoSpeller,
+        Outcome::Complete => {
+            save_memo();
+            Finished::Complete
+        }
         Outcome::Superseded => Finished::Superseded,
     }
 }

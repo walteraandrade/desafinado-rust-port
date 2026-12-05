@@ -22,6 +22,7 @@ pub use self::display_map::{DisplayMap, WrappingIndent};
 pub(crate) use self::text_wrapper::LineLayout;
 #[cfg(test)]
 pub(crate) use self::text_wrapper::PROGRESSIVE_MIN_BYTES;
+pub(crate) use self::text_wrapper::{WrapJob, WrappedLines};
 
 // Re-export FoldRange and extract_fold_ranges
 pub use folding::FoldRange;

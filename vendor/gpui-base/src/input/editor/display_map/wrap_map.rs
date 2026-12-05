@@ -10,7 +10,9 @@ use gpui::{App, Font, Pixels};
 use ropey::Rope;
 
 use super::fold_map::FoldMap;
-use super::text_wrapper::{LineItem, TextWrapper, WrapDisplayPoint, WrappingIndent};
+use super::text_wrapper::{
+    LineItem, TextWrapper, WrapDisplayPoint, WrapJob, WrappedLines, WrappingIndent,
+};
 use super::{BufferPoint, WrapPoint};
 use crate::input::RopeExt;
 
@@ -187,6 +189,21 @@ impl WrapMap {
         cx: &mut App,
     ) -> Option<Range<usize>> {
         self.wrapper.refine_lines(lines, deadline, cx)
+    }
+
+    /// See [`TextWrapper::wrap_job`].
+    pub(super) fn wrap_job(
+        &self,
+        rows: Range<usize>,
+        max_bytes: usize,
+        text_system: &std::sync::Arc<gpui::TextSystem>,
+    ) -> Option<(WrapJob, usize)> {
+        self.wrapper.wrap_job(rows, max_bytes, text_system)
+    }
+
+    /// See [`TextWrapper::apply_wrapped`].
+    pub(super) fn apply_wrapped(&mut self, done: WrappedLines) -> Option<Range<usize>> {
+        self.wrapper.apply_wrapped(done)
     }
 
     /// Initialize with text

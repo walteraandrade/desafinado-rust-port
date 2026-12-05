@@ -736,9 +736,11 @@ impl Workspace {
             cx.on_release(|this, cx| {
                 this.keep_place_now(cx);
                 this.flush_all();
+                crate::spelling::flush_memo();
             }),
             cx.on_app_quit(|this, _| {
                 this.flush_all();
+                crate::spelling::flush_memo();
                 this.services.flush_records();
                 let write = this.saves.task.clone();
                 async move {

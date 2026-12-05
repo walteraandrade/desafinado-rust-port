@@ -4,6 +4,7 @@
 
 pub mod document;
 mod english;
+pub mod memo;
 pub mod pass;
 mod portuguese;
 pub mod settings;
@@ -22,7 +23,7 @@ pub enum Language {
     Portuguese,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum IssueKind {
     Spelling,
     Grammar,
@@ -30,7 +31,7 @@ pub enum IssueKind {
 
 /// A problem in a piece of text, with the replacements that would fix it. An empty
 /// replacement removes the text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Issue {
     /// Byte range in the text that was checked.
     pub range: Range<usize>,

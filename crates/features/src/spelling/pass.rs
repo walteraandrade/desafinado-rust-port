@@ -56,7 +56,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Checks one chunk of Blocks: each Block's text with the issues found in it.
-pub type CheckChunk = dyn Fn(Vec<String>) -> Vec<(String, Vec<Issue>)> + Sync;
+pub type CheckChunk<'a> = dyn Fn(Vec<String>) -> Vec<(String, Vec<Issue>)> + Sync + 'a;
 
 /// Checks `chunk` with `speller`, Block by Block.
 pub fn check_chunk(speller: &mut Speller, chunk: Vec<String>) -> Vec<(String, Vec<Issue>)> {
@@ -74,7 +74,7 @@ pub fn check_chunk(speller: &mut Speller, chunk: Vec<String>) -> Vec<(String, Ve
 pub fn run(
     blocks: &[(usize, String)],
     checked: &Mutex<Checked>,
-    check: &CheckChunk,
+    check: &CheckChunk<'_>,
     plan: &Plan<'_>,
 ) -> Outcome {
     let mut todo = document::unchecked_at(blocks, &lock(checked));

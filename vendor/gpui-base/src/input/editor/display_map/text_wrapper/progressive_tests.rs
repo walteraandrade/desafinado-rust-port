@@ -8,7 +8,7 @@ const WIDTH: f32 = 100.;
 const ROW: usize = 10;
 
 /// Breaks every `ROW` bytes at a character boundary, whatever the width.
-fn fake_wrap(line: &str, _: Pixels, _: usize, _: Option<&Prior>) -> MeasuredWrap {
+pub(super) fn fake_wrap(line: &str, _: Pixels, _: usize, _: Option<&Prior>) -> MeasuredWrap {
     let mut boundaries = Vec::new();
     let mut row_start = 0;
     for (ix, ch) in line.char_indices() {
@@ -23,7 +23,7 @@ fn fake_wrap(line: &str, _: Pixels, _: usize, _: Option<&Prior>) -> MeasuredWrap
     }
 }
 
-fn document(lines: usize) -> Rope {
+pub(super) fn document(lines: usize) -> Rope {
     let text: Vec<String> = (0..lines)
         .map(|n| match n % 5 {
             0 => String::new(),
@@ -40,19 +40,19 @@ fn empty() -> TextWrapper {
     TextWrapper::new(test_font(), px(14.), Some(px(WIDTH)))
 }
 
-fn exact(text: &Rope) -> TextWrapper {
+pub(super) fn exact(text: &Rope) -> TextWrapper {
     let mut wrapper = empty();
     wrapper.update_lines(text, &(0..0), text, false, None, &mut fake_wrap);
     wrapper
 }
 
-fn progressive(text: &Rope, focus: &[Range<usize>]) -> TextWrapper {
+pub(super) fn progressive(text: &Rope, focus: &[Range<usize>]) -> TextWrapper {
     let mut wrapper = empty();
     wrapper.update_lines(text, &(0..0), text, false, Some(focus), &mut fake_wrap);
     wrapper
 }
 
-fn rows(wrapper: &TextWrapper) -> Vec<(Vec<Range<usize>>, u32, usize)> {
+pub(super) fn rows(wrapper: &TextWrapper) -> Vec<(Vec<Range<usize>>, u32, usize)> {
     wrapper
         .iter_lines()
         .map(|line| (line.wrapped_lines.to_vec(), line.indent, line.zone_rows))
