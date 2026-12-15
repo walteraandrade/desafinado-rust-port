@@ -10,6 +10,8 @@ pub struct LibraryRoot {
     pub skills: Vec<Skill>,
     pub label: String,
     pub removable: bool,
+    #[serde(default)]
+    pub shared: bool,
 }
 
 impl LibraryRoot {
@@ -20,6 +22,7 @@ impl LibraryRoot {
             skills: scan.skills,
             label: label.into(),
             removable,
+            shared: false,
         }
     }
 }
@@ -59,6 +62,13 @@ pub struct CreateSkillRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum CreateSkillResult {
-    Created { path: String, name: String },
-    Failed { reason: String },
+    Created {
+        path: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    Failed {
+        reason: String,
+    },
 }

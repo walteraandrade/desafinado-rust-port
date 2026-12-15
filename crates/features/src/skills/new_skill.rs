@@ -17,7 +17,7 @@ pub enum NewSkillOutcome {
 impl From<CreateSkillResult> for NewSkillOutcome {
     fn from(result: CreateSkillResult) -> Self {
         match result {
-            CreateSkillResult::Created { path, name } => Self::Created { path, name },
+            CreateSkillResult::Created { path, name, .. } => Self::Created { path, name },
             CreateSkillResult::Failed { reason } => Self::Failed { reason },
         }
     }
@@ -32,7 +32,9 @@ pub struct NewSkillDraft {
 }
 
 pub fn writable_roots(roots: &[LibraryRoot]) -> Vec<&LibraryRoot> {
-    roots.iter().filter(|root| root.readable).collect()
+    let shared = roots.iter().filter(|root| root.shared);
+    let others = roots.iter().filter(|root| !root.shared && root.readable);
+    shared.chain(others).collect()
 }
 
 pub fn first_writable_root(roots: &[LibraryRoot]) -> Option<&LibraryRoot> {
@@ -111,6 +113,7 @@ mod tests {
             root: "/home/u/.claude/skills".to_string(),
             label: "~/.claude/skills".to_string(),
             removable: false,
+            shared: false,
             readable: true,
             skills: vec![skill("pdf")],
         }
@@ -134,6 +137,17 @@ mod tests {
         };
         let all = [a.clone(), gone, b.clone()];
         assert_eq!(writable_roots(&all), vec![&a, &b]);
+    }
+
+    #[test]
+    fn writable_roots_puts_the_shared_root_first_even_before_its_folder_exists() {
+        let claude = root();
+        let shared = LibraryRoot {
+            shared: true,
+            ..root_at("/home/u/.agents/skills", false)
+        };
+        let all = [claude.clone(), shared.clone()];
+        assert_eq!(writable_roots(&all), vec![&shared, &claude]);
     }
 
     #[test]

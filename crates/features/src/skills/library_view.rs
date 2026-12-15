@@ -96,6 +96,7 @@ mod tests {
             root: "/skills".to_string(),
             label: "/skills".to_string(),
             removable: false,
+            shared: false,
             readable: true,
             skills,
         }

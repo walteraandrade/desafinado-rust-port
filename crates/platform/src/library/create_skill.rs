@@ -1,13 +1,15 @@
 use desafinado_core::log_err::LogErr;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 
 pub use desafinado_features::skills::library::CreateSkillResult;
 use desafinado_features::skills::skill_frontmatter::check_skill_name;
 pub use desafinado_features::skills::skill_template::{TEMPLATE_DESCRIPTION, skill_template};
 
 use super::handlers::{LibraryDeps, is_listed_root};
+use super::roots::{claude_root, shared_root};
 use super::scan::SKILL_FILE_NAME;
 use crate::files::{parse_path_request, write_atomic_unconditionally};
 use crate::fs_failure::describe_failure;
@@ -33,6 +35,36 @@ fn make_folder(folder: &Path, name: &str) -> Option<CreateSkillResult> {
     }
 }
 
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn link_for_claude(home: &str, folder: &Path, name: &str) -> Option<String> {
+    let claude = PathBuf::from(claude_root(home));
+    let shared = PathBuf::from(shared_root(home));
+    if same_folder(&claude, &shared) {
+        return None;
+    }
+    let link = claude.join(name);
+    let outcome = fs::create_dir_all(&claude).and_then(|()| symlink(folder, &link));
+    match outcome {
+        Ok(()) => None,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Some(format!(
+            "Claude Code already has a skill named \"{name}\", so this one was not linked there"
+        )),
+        Err(error) => {
+            log::warn!("linking {} for Claude Code: {error}", folder.display());
+            Some(format!(
+                "Could not link it for Claude Code: {}",
+                describe_failure(&error)
+            ))
+        }
+    }
+}
+
 pub fn create_skill(deps: &LibraryDeps, root: &str, name: &str) -> CreateSkillResult {
     let Some(root) = parse_path_request(root) else {
         return failed("Invalid request");
@@ -48,6 +80,10 @@ pub fn create_skill(deps: &LibraryDeps, root: &str, name: &str) -> CreateSkillRe
         None => return failed(format!("Could not read {}", super::roots::ROOTS_FILE_NAME)),
         Some(false) => return failed("Not a Library folder"),
         Some(true) => {}
+    }
+    let shared = root == shared_root(deps.home);
+    if shared && let Err(error) = fs::create_dir_all(&root) {
+        return failed(describe_failure(&error));
     }
     let folder = Path::new(&root).join(name);
     if let Some(refused) = make_folder(&folder, name) {
@@ -65,12 +101,18 @@ pub fn create_skill(deps: &LibraryDeps, root: &str, name: &str) -> CreateSkillRe
         fs::remove_dir(&folder).log_warn();
         return failed(describe_failure(&error));
     }
+    let note = if shared {
+        link_for_claude(deps.home, &folder, name)
+    } else {
+        None
+    };
     CreateSkillResult::Created {
         path: fs::canonicalize(&file)
             .unwrap_or(file)
             .to_string_lossy()
             .into_owned(),
         name: name.to_owned(),
+        note,
     }
 }
 
@@ -79,7 +121,6 @@ mod tests {
     use super::*;
     use crate::library::{RealFileSystem, RootsStore};
     use desafinado_features::skills::frontmatter_fields::{FrontmatterReading, read_frontmatter};
-    use std::os::unix::fs::symlink;
 
     struct Env {
         _dir: tempfile::TempDir,
@@ -114,6 +155,84 @@ mod tests {
         fn claude(&self) -> String {
             format!("{}/.claude/skills", self.home)
         }
+        fn agents(&self) -> String {
+            format!("{}/.agents/skills", self.home)
+        }
+    }
+
+    #[test]
+    fn a_skill_for_all_agents_is_linked_where_claude_code_reads_skills() {
+        let e = env();
+        let result = create_skill(&e.deps(), &e.agents(), "shared-one");
+        assert!(matches!(
+            result,
+            CreateSkillResult::Created { note: None, .. }
+        ));
+        let link = Path::new(&e.claude()).join("shared-one");
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new(&e.agents()).join("shared-one")
+        );
+        assert!(link.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn creates_the_shared_and_claude_folders_when_they_do_not_exist_yet() {
+        let e = env();
+        fs::remove_dir(e.claude()).unwrap();
+        fs::remove_dir(e.agents()).unwrap();
+        let result = create_skill(&e.deps(), &e.agents(), "first");
+        assert!(matches!(
+            result,
+            CreateSkillResult::Created { note: None, .. }
+        ));
+        assert!(Path::new(&e.agents()).join("first/SKILL.md").is_file());
+        assert!(Path::new(&e.claude()).join("first/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn keeps_a_claude_code_skill_with_the_same_name_and_says_so() {
+        let e = env();
+        fs::create_dir(format!("{}/taken", e.claude())).unwrap();
+        let CreateSkillResult::Created { note, .. } = create_skill(&e.deps(), &e.agents(), "taken")
+        else {
+            panic!("not created")
+        };
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "Claude Code already has a skill named \"taken\", so this one was not linked there"
+            )
+        );
+        assert!(
+            fs::symlink_metadata(format!("{}/taken", e.claude()))
+                .unwrap()
+                .is_dir()
+        );
+    }
+
+    #[test]
+    fn links_nothing_when_claude_code_already_reads_the_shared_folder() {
+        let e = env();
+        fs::remove_dir(e.claude()).unwrap();
+        symlink(e.agents(), e.claude()).unwrap();
+        let result = create_skill(&e.deps(), &e.agents(), "one-folder");
+        assert!(matches!(
+            result,
+            CreateSkillResult::Created { note: None, .. }
+        ));
+        assert!(
+            fs::symlink_metadata(format!("{}/one-folder", e.agents()))
+                .unwrap()
+                .is_dir()
+        );
+    }
+
+    #[test]
+    fn a_skill_in_another_folder_is_not_linked() {
+        let e = env();
+        create_skill(&e.deps(), &e.claude(), "only-claude");
+        assert!(!Path::new(&e.agents()).join("only-claude").exists());
     }
 
     #[test]
@@ -125,7 +244,8 @@ mod tests {
             result,
             CreateSkillResult::Created {
                 path: path.clone(),
-                name: "pdf-processing".into()
+                name: "pdf-processing".into(),
+                note: None,
             }
         );
         let text = fs::read_to_string(path).unwrap();

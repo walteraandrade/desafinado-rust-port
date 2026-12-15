@@ -128,7 +128,8 @@ impl NewSkillDialog {
                     .px(px(12.))
                     .gap(px(8.))
                     .child(ui::check(chosen, roles))
-                    .child(div().truncate().child(root.label.clone()))
+                    .child(div().flex_1().truncate().child(root.label.clone()))
+                    .when(root.shared, |row| row.child(ui::meta("All agents", roles)))
             }))
             .into_any_element()
     }
@@ -144,6 +145,7 @@ impl Render for NewSkillDialog {
             None => draft.problems.clone(),
         };
         let focused = self.name.read(cx).focus_handle(cx).is_focused(window);
+        let shared = self.chosen().is_some_and(|root| root.shared);
         let ready = draft.ready && !self.busy;
         ui::modal_backdrop(
             "new-skill-backdrop",
@@ -152,7 +154,7 @@ impl Render for NewSkillDialog {
                 .key_context("NewSkillDialog")
                 .on_action(cx.listener(Self::submit))
                 .on_action(cx.listener(Self::cancel))
-                .child(ui::title("New skill", roles))
+                .child(ui::title("Create skill", roles))
                 .child(ui::detail(
                     "Creates a folder and a SKILL.md from a template, then opens it.",
                     roles,
@@ -189,7 +191,14 @@ impl Render for NewSkillDialog {
                                     )
                                     .mt(px(4.))
                                     .truncate(),
-                                ),
+                                )
+                                .when(shared, |this| {
+                                    this.child(ui::meta(
+                                        "Codex, Gemini and other agents read this folder. \
+                                         Claude Code gets a link in ~/.claude/skills.",
+                                        roles,
+                                    ))
+                                }),
                         ),
                 )
                 .child(

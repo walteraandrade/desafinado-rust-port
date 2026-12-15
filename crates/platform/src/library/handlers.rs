@@ -3,7 +3,8 @@ pub use desafinado_features::skills::library::{
 };
 
 use super::roots::{
-    ROOTS_FILE_NAME, RootsLoad, RootsStore, default_roots, display_path, with_root, without_root,
+    ROOTS_FILE_NAME, RootsLoad, RootsStore, default_roots, display_path, shared_root, with_root,
+    without_root,
 };
 use super::scan::{ScanOptions, SkillFileSystem, scan_skill_roots};
 use crate::files::parse_path_request;
@@ -37,7 +38,11 @@ pub fn list_library(deps: &LibraryDeps) -> LibrarySnapshot {
             .map(|scan| {
                 let label = display_path(&scan.root, deps.home);
                 let removable = !defaults.contains(&scan.root);
-                LibraryRoot::from_scan(scan, label, removable)
+                let shared = scan.root == shared_root(deps.home);
+                LibraryRoot {
+                    shared,
+                    ..LibraryRoot::from_scan(scan, label, removable)
+                }
             })
             .collect(),
         problem,
