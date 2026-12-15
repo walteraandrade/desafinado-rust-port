@@ -138,6 +138,7 @@ actions!(
     desafinado,
     [
         NewDocument,
+        CreateSkill,
         OpenDocument,
         SaveDocument,
         SaveDocumentAs,
@@ -1614,7 +1615,7 @@ impl Workspace {
                     dialog.update(cx, |dialog, cx| dialog.fail(reason, cx));
                 }
             }
-            CreateSkillResult::Created { path, name } => {
+            CreateSkillResult::Created { path, name, note } => {
                 self.new_skill = None;
                 self.library
                     .update(cx, super::library_panel::LibraryPanel::refresh);
@@ -1623,6 +1624,9 @@ impl Workspace {
                 if self.session_path() == Some(path.as_path()) {
                     self.notify_success(format!("Created {name}"), cx);
                     self.focus_text(window, cx);
+                }
+                if let Some(note) = note {
+                    self.notify(note, cx);
                 }
             }
         }
@@ -1943,8 +1947,12 @@ impl Workspace {
                 match event {
                     NewSkillEvent::Close => {
                         this.new_skill = None;
-                        this.library
-                            .update(cx, |library, cx| library.focus_tree(window, cx));
+                        if this.library_open() {
+                            this.library
+                                .update(cx, |library, cx| library.focus_tree(window, cx));
+                        } else {
+                            this.focus_text(window, cx);
+                        }
                     }
                     NewSkillEvent::Create(request) => {
                         this.guard(LeaveIntent::CreateSkill(request.clone()), window, cx);
@@ -2115,6 +2123,19 @@ impl Workspace {
 
     fn new_document(&mut self, _: &NewDocument, window: &mut Window, cx: &mut Context<Self>) {
         self.guard(LeaveIntent::New, window, cx);
+    }
+
+    fn create_skill_from_menu(
+        &mut self,
+        _: &CreateSkill,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        self.open_menu = None;
+        self.open_new_skill(window, cx);
     }
 
     fn clear_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2777,6 +2798,7 @@ impl Workspace {
                 let problems = self.frontmatter_problems(cx).len();
                 let mut rows = vec![
                     row("New", Some("Ctrl+N"), Box::new(NewDocument), false),
+                    row("Create skill…", None, Box::new(CreateSkill), false),
                     row("Open…", Some("Ctrl+O"), Box::new(OpenDocument), false),
                     row("Save", Some("Ctrl+S"), Box::new(SaveDocument), false),
                     row(
@@ -3723,6 +3745,7 @@ fn frontmatter_scroll(current: Pixels, full: Pixels, delta: Pixels, editor_at_to
 impl Workspace {
     fn with_actions(&self, root: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         root.on_action(cx.listener(Self::new_document))
+            .on_action(cx.listener(Self::create_skill_from_menu))
             .on_action(cx.listener(Self::open_document))
             .on_action(cx.listener(Self::save_document))
             .on_action(cx.listener(Self::save_document_as))

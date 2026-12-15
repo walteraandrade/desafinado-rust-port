@@ -3,7 +3,8 @@ pub use desafinado_features::skills::library::{
 };
 
 use super::roots::{
-    ROOTS_FILE_NAME, RootsLoad, RootsStore, default_roots, display_path, with_root, without_root,
+    ROOTS_FILE_NAME, RootsLoad, RootsStore, default_roots, display_path, shared_root, with_root,
+    without_root,
 };
 use super::scan::{ScanOptions, SkillFileSystem, scan_skill_roots};
 use crate::files::parse_path_request;
@@ -37,7 +38,11 @@ pub fn list_library(deps: &LibraryDeps) -> LibrarySnapshot {
             .map(|scan| {
                 let label = display_path(&scan.root, deps.home);
                 let removable = !defaults.contains(&scan.root);
-                LibraryRoot::from_scan(scan, label, removable)
+                let shared = scan.root == shared_root(deps.home);
+                LibraryRoot {
+                    shared,
+                    ..LibraryRoot::from_scan(scan, label, removable)
+                }
             })
             .collect(),
         problem,
@@ -208,6 +213,18 @@ mod tests {
         let snapshot = list_library(&e.deps());
         assert_eq!(snapshot.roots[0].skills.len(), 1);
         assert!(snapshot.roots[1].skills.is_empty());
+    }
+
+    #[test]
+    fn marks_only_the_agents_folder_as_shared() {
+        let e = env();
+        e.store.save(&["/definitely/missing".to_owned()]).unwrap();
+        let shared: Vec<bool> = list_library(&e.deps())
+            .roots
+            .iter()
+            .map(|root| root.shared)
+            .collect();
+        assert_eq!(shared, [false, true, false]);
     }
 
     #[test]

@@ -6,11 +6,16 @@ use crate::files::write_atomic_unconditionally;
 
 pub const ROOTS_FILE_NAME: &str = "library-roots.json";
 
+pub fn claude_root(home: &str) -> String {
+    format!("{home}/.claude/skills")
+}
+
+pub fn shared_root(home: &str) -> String {
+    format!("{home}/.agents/skills")
+}
+
 pub fn default_roots(home: &str) -> Vec<String> {
-    vec![
-        format!("{home}/.claude/skills"),
-        format!("{home}/.agents/skills"),
-    ]
+    vec![claude_root(home), shared_root(home)]
 }
 
 pub fn display_path(path: &str, home: &str) -> String {
