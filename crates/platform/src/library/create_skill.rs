@@ -42,26 +42,35 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn could_not_link(folder: &Path, error: &io::Error) -> String {
+    log::warn!("linking {} for Claude Code: {error}", folder.display());
+    format!(
+        "Could not link it for Claude Code: {}",
+        describe_failure(error)
+    )
+}
+
 fn link_for_claude(home: &str, folder: &Path, name: &str) -> Option<String> {
     let claude = PathBuf::from(claude_root(home));
     let shared = PathBuf::from(shared_root(home));
     if same_folder(&claude, &shared) {
         return None;
     }
+    if let Err(error) = fs::create_dir_all(&claude) {
+        return Some(could_not_link(folder, &error));
+    }
     let link = claude.join(name);
-    let outcome = fs::create_dir_all(&claude).and_then(|()| symlink(folder, &link));
-    match outcome {
+    match symlink(folder, &link) {
         Ok(()) => None,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Some(format!(
-            "Claude Code already has a skill named \"{name}\", so this one was not linked there"
-        )),
-        Err(error) => {
-            log::warn!("linking {} for Claude Code: {error}", folder.display());
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::read_link(&link).is_ok_and(|target| target == folder) {
+                return None;
+            }
             Some(format!(
-                "Could not link it for Claude Code: {}",
-                describe_failure(&error)
+                "Claude Code already has a skill named \"{name}\", so this one was not linked there"
             ))
         }
+        Err(error) => Some(could_not_link(folder, &error)),
     }
 }
 
@@ -231,8 +240,44 @@ mod tests {
     #[test]
     fn a_skill_in_another_folder_is_not_linked() {
         let e = env();
-        create_skill(&e.deps(), &e.claude(), "only-claude");
+        let result = create_skill(&e.deps(), &e.claude(), "only-claude");
+        assert!(matches!(
+            result,
+            CreateSkillResult::Created { note: None, .. }
+        ));
+        let made = fs::symlink_metadata(format!("{}/only-claude", e.claude())).unwrap();
+        assert!(made.is_dir());
         assert!(!Path::new(&e.agents()).join("only-claude").exists());
+    }
+
+    #[test]
+    fn reuses_a_link_left_behind_by_an_earlier_skill_with_the_same_name() {
+        let e = env();
+        let target = Path::new(&e.agents()).join("again");
+        symlink(&target, format!("{}/again", e.claude())).unwrap();
+        let result = create_skill(&e.deps(), &e.agents(), "again");
+        assert!(matches!(
+            result,
+            CreateSkillResult::Created { note: None, .. }
+        ));
+        assert!(Path::new(&e.claude()).join("again/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn still_creates_the_skill_and_says_why_when_claude_code_folder_cannot_be_made() {
+        let e = env();
+        fs::remove_dir(e.claude()).unwrap();
+        fs::write(e.claude(), "not a folder").unwrap();
+        let CreateSkillResult::Created { note, .. } =
+            create_skill(&e.deps(), &e.agents(), "blocked")
+        else {
+            panic!("not created")
+        };
+        assert!(
+            note.unwrap()
+                .starts_with("Could not link it for Claude Code: ")
+        );
+        assert!(Path::new(&e.agents()).join("blocked/SKILL.md").is_file());
     }
 
     #[test]

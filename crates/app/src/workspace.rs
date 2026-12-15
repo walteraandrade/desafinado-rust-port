@@ -1626,7 +1626,7 @@ impl Workspace {
                     self.focus_text(window, cx);
                 }
                 if let Some(note) = note {
-                    self.notify_with(note, ToastTone::Danger, Vec::new(), cx);
+                    self.notify(note, cx);
                 }
             }
         }

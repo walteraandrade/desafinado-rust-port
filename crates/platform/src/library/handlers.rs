@@ -216,6 +216,18 @@ mod tests {
     }
 
     #[test]
+    fn marks_only_the_agents_folder_as_shared() {
+        let e = env();
+        e.store.save(&["/definitely/missing".to_owned()]).unwrap();
+        let shared: Vec<bool> = list_library(&e.deps())
+            .roots
+            .iter()
+            .map(|root| root.shared)
+            .collect();
+        assert_eq!(shared, [false, true, false]);
+    }
+
+    #[test]
     fn keeps_an_unreadable_root_in_the_list_marked() {
         let e = env();
         e.store.save(&["/definitely/missing".to_owned()]).unwrap();
