@@ -115,10 +115,13 @@ impl Held {
     }
 }
 
+#[derive(Clone)]
 struct State {
     /// The stored key is still being read, which can take as long as the keyring needs
     /// (it may be asking the user to unlock it).
     loading: bool,
+    /// The key is being saved or removed, which can take as long.
+    changing: bool,
     held: Held,
     on_disk: Option<StoredFormat>,
     keyring_available: bool,
@@ -127,10 +130,12 @@ struct State {
 pub struct KeyStore {
     keyring: Box<dyn Keyring>,
     file: Box<dyn KeyFile>,
+    /// Never held while the keyring answers.
     state: Mutex<State>,
-    loaded: Condvar,
-    /// What [`Self::status`] shows. Apart from `state`, which a change holds while it waits
-    /// for the keyring.
+    settled: Condvar,
+    /// Held through a change, so that changes run one after the other.
+    changes: Mutex<()>,
+    /// What [`Self::status`] shows.
     shown: Mutex<KeyDetails>,
 }
 
@@ -142,7 +147,7 @@ impl Drop for EndLoad<'_> {
         let mut state = self.0.lock();
         state.loading = false;
         self.0.show(&state);
-        self.0.loaded.notify_all();
+        self.0.settled.notify_all();
     }
 }
 
@@ -155,6 +160,16 @@ fn details(state: &State, backend: String) -> KeyDetails {
         backend,
         unreadable: state.held.unreadable,
         reading: state.loading,
+    }
+}
+
+/// Ends a change however it ends, for the same reason.
+struct EndChange<'a>(&'a KeyStore);
+
+impl Drop for EndChange<'_> {
+    fn drop(&mut self) {
+        self.0.lock().changing = false;
+        self.0.settled.notify_all();
     }
 }
 
@@ -187,6 +202,7 @@ impl KeyStore {
     pub fn new(keyring: Box<dyn Keyring>, file: Box<dyn KeyFile>) -> Self {
         let state = State {
             loading: false,
+            changing: false,
             held: Held::none(),
             on_disk: None,
             keyring_available: false,
@@ -196,7 +212,8 @@ impl KeyStore {
             keyring,
             file,
             state: Mutex::new(state),
-            loaded: Condvar::new(),
+            settled: Condvar::new(),
+            changes: Mutex::new(()),
         }
     }
 
@@ -205,8 +222,8 @@ impl KeyStore {
     }
 
     fn lock_loaded(&self) -> std::sync::MutexGuard<'_, State> {
-        self.loaded
-            .wait_while(self.lock(), |state| state.loading)
+        self.settled
+            .wait_while(self.lock(), |state| state.loading || state.changing)
             .unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -235,10 +252,12 @@ impl KeyStore {
     /// The key. Waits up to `patience` for the stored one to be read, so not for the UI thread.
     pub fn current(&self, patience: Duration) -> Result<Option<ApiKey>, KeyNotRead> {
         let (state, _) = self
-            .loaded
-            .wait_timeout_while(self.lock(), patience, |state| state.loading)
+            .settled
+            .wait_timeout_while(self.lock(), patience, |state| {
+                state.loading || state.changing
+            })
             .unwrap_or_else(PoisonError::into_inner);
-        if state.loading {
+        if state.loading || state.changing {
             return Err(KeyNotRead);
         }
         Ok(state.held.key.clone())
@@ -297,12 +316,21 @@ impl KeyStore {
         }
     }
 
-    /// Locks the state to change the key, which ends a load still running.
-    fn lock_to_change(&self) -> std::sync::MutexGuard<'_, State> {
+    /// Runs `change` on a copy of the state, without the lock, and keeps what it leaves. Ends a
+    /// load still running: what was changed wins over what it reads.
+    fn change(&self, change: impl FnOnce(&mut State)) -> KeyDetails {
+        let _turn = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        let _end = EndChange(self);
+        let mut next = {
+            let mut state = self.lock();
+            state.loading = false;
+            state.changing = true;
+            state.clone()
+        };
+        change(&mut next);
         let mut state = self.lock();
-        state.loading = false;
-        self.loaded.notify_all();
-        state
+        *state = next;
+        self.show(&state)
     }
 
     fn persist(&self, state: &mut State, key: &str, format: StoredFormat) -> Option<Held> {
@@ -331,7 +359,8 @@ impl KeyStore {
     }
 
     fn keep_for_session(&self, state: &mut State, key: &str) -> Held {
-        if self.stored_format() != Some(StoredFormat::Keyring) {
+        state.on_disk = self.stored_format();
+        if state.on_disk != Some(StoredFormat::Keyring) {
             self.file.remove().log_err();
             state.on_disk = None;
         }
@@ -339,37 +368,37 @@ impl KeyStore {
     }
 
     pub fn save(&self, key: &str) -> KeyDetails {
-        let mut state = self.lock_to_change();
-        state.keyring_available = self.keyring.available();
-        let persisted = if state.keyring_available {
-            self.persist(&mut state, key, StoredFormat::Keyring)
-        } else {
-            None
-        };
-        state.held = match persisted {
-            Some(held) => held,
-            None => self.keep_for_session(&mut state, key),
-        };
-        self.show(&state)
+        self.change(|state| {
+            state.keyring_available = self.keyring.available();
+            let persisted = if state.keyring_available {
+                self.persist(state, key, StoredFormat::Keyring)
+            } else {
+                None
+            };
+            state.held = match persisted {
+                Some(held) => held,
+                None => self.keep_for_session(state, key),
+            };
+        })
     }
 
     pub fn keep_as_plain_text(&self) -> KeyDetails {
-        let mut state = self.lock();
-        if let (Some(key), KeyStorage::Session) = (state.held.key.clone(), state.held.storage)
-            && let Some(held) = self.persist(&mut state, key.expose(), StoredFormat::PlainText)
-        {
-            state.held = held;
-        }
-        self.show(&state)
+        self.change(|state| {
+            if let (Some(key), KeyStorage::Session) = (state.held.key.clone(), state.held.storage)
+                && let Some(held) = self.persist(state, key.expose(), StoredFormat::PlainText)
+            {
+                state.held = held;
+            }
+        })
     }
 
     pub fn clear(&self) -> KeyDetails {
-        let mut state = self.lock_to_change();
-        self.file.remove().log_err();
-        self.keyring.delete().log_err();
-        state.on_disk = None;
-        state.held = Held::none();
-        self.show(&state)
+        self.change(|state| {
+            self.file.remove().log_err();
+            self.keyring.delete().log_err();
+            state.on_disk = None;
+            state.held = Held::none();
+        })
     }
 }
 
@@ -516,6 +545,50 @@ mod tests {
         }
     }
 
+    /// A keyring that removes the key only once `answer` is dropped.
+    struct SlowToRemove(
+        FakeKeyring,
+        std::sync::mpsc::SyncSender<()>,
+        Mutex<std::sync::mpsc::Receiver<()>>,
+    );
+
+    impl Keyring for SlowToRemove {
+        fn available(&self) -> bool {
+            self.0.available()
+        }
+        fn backend(&self) -> String {
+            self.0.backend()
+        }
+        fn set(&self, secret: &str) -> Result<(), KeyringError> {
+            self.0.set(secret)
+        }
+        fn get(&self) -> Result<Option<String>, KeyringError> {
+            self.0.get()
+        }
+        fn delete(&self) -> Result<(), KeyringError> {
+            self.1.send(()).unwrap();
+            assert!(self.2.lock().unwrap().recv().is_err());
+            self.0.delete()
+        }
+    }
+
+    #[test]
+    fn a_slow_change_holds_up_neither_the_status_nor_a_request_past_its_patience() {
+        let (asked, was_asked) = std::sync::mpsc::sync_channel(1);
+        let (answer, answered) = std::sync::mpsc::channel();
+        let slow = SlowToRemove(FakeKeyring::new(true), asked, Mutex::new(answered));
+        let store = Arc::new(KeyStore::new(Box::new(slow), Box::new(FakeFile::default())));
+        store.save("sk-1");
+        let changing = Arc::clone(&store);
+        let clear = std::thread::spawn(move || changing.clear());
+        was_asked.recv().unwrap();
+        assert!(store.status().present);
+        assert_eq!(store.current(NOW), Err(KeyNotRead));
+        drop(answer);
+        assert!(!clear.join().unwrap().present);
+        assert_eq!(store.current(NOW), Ok(None));
+    }
+
     struct Loading {
         store: Arc<KeyStore>,
         load: std::thread::JoinHandle<KeyDetails>,
@@ -622,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn a_save_that_fails_during_the_load_leaves_the_stored_secret() {
+    fn a_save_that_fails_during_the_load_does_not_delete_the_keyring_entry() {
         let Loading {
             store,
             load,
@@ -631,7 +704,9 @@ mod tests {
             file,
         } = loading_store();
         file.with(|state| state.fail_write = true);
-        assert_eq!(store.save("new").storage, KeyStorage::Session);
+        let saved = store.save("new");
+        assert_eq!(saved.storage, KeyStorage::Session);
+        assert!(saved.keyring_stored);
         assert!(keyring.with(|state| state.secret.is_some()));
         drop(answer);
         load.join().unwrap();
