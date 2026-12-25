@@ -65,6 +65,7 @@ jobs:
         with:
           workspaces: vendor/gpui-base
       - run: cargo fmt --manifest-path vendor/gpui-base/Cargo.toml --check
+      - run: cargo fmt --manifest-path vendor/gpui-pre-wgpu/Cargo.toml --check
       - name: Test the patched gpui-base (ADR 0003)
         run: cargo test --locked --manifest-path vendor/gpui-base/Cargo.toml --features test-support --lib
 

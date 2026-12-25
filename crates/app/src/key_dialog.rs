@@ -110,6 +110,14 @@ impl KeyDialog {
         }
     }
 
+    /// The stored key was read after the dialog opened.
+    pub fn key_read(&mut self, state: KeyDetails, cx: &mut Context<Self>) {
+        if !self.busy {
+            self.state = state;
+            cx.notify();
+        }
+    }
+
     fn value(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
     }

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/ai", "crates/core", "crates/features", "crates/platform", "crates/runtime", "crates/app"]
-exclude = ["spikes/gpui-editor", "vendor/gpui-base", "tools/xdrive"]
+exclude = ["spikes/gpui-editor", "vendor/gpui-base", "vendor/gpui-pre-wgpu", "tools/xdrive"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +18,8 @@ unicode-segmentation = "1"
 thiserror = "2"
 log = "0.4"
 rustix = { version = "1.1.6", features = ["fs", "process"] }
+# Only to load the GPU drivers early; the version gpui-kit uses, patched below.
+gpui-pre-wgpu = "=0.3.12"
 gpui-kit = { version = "=0.9.1", features = ["tree-sitter-markdown"] }
 # The motion library, pinned to one revision of its GitHub repository. Both crates must
 # come from the same revision: the editor hands ginga's types to ginga-gpui.
@@ -95,3 +97,6 @@ unused_result_ok = "warn"
 # Replacement shows in the text (ADR 0003). vendor/gpui-base/PATCH.md lists the changes.
 [patch.crates-io]
 gpui-base = { path = "vendor/gpui-base" }
+# gpui-pre-wgpu 0.3.12 that tries Vulkan before loading the OpenGL drivers, so the window
+# opens sooner. vendor/gpui-pre-wgpu/PATCH.md lists the changes.
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }

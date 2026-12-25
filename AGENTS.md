@@ -38,6 +38,8 @@ CI also builds the app and starts it off-screen with [`scripts/smoke.sh`](script
 - Keep the returned `Task` or call `.detach()`. A dropped `Task` cancels the work.
 - `gpui-kit` pins the GPUI version (`gpui-pre`). Read its source in `~/.cargo/registry` before guessing an API.
 - `gpui-base` is not the registry copy: `vendor/gpui-base` is patched with inlays and block zones ([ADR 0003](docs/adr/0003-inline-suggestions-on-patched-gpui-base.md)). Read the input module there, and on a gpui-kit bump re-apply the patch as [`vendor/gpui-base/PATCH.md`](vendor/gpui-base/PATCH.md) says.
+- `gpui-pre-wgpu` is not the registry copy either: `vendor/gpui-pre-wgpu` loads the GPU drivers in a way that opens the window sooner ([`PATCH.md`](vendor/gpui-pre-wgpu/PATCH.md)).
+- Nothing before the first frame may wait on D-Bus, the network or another process: `KeyStore::status` never waits for the stored key, `KeyStore::current` does, so call `current` off the UI thread.
 
 ## UI
 

@@ -514,7 +514,8 @@ pub struct Workspace {
     menu_return: Option<FocusHandle>,
     quick_actions: QuickActionSettings,
     settings_saves: SettingsSaves,
-    key_present: bool,
+    /// No key is stored; false until the stored one has been read ([`Self::await_key`]).
+    key_missing: bool,
     key_dialog: Option<Entity<KeyDialog>>,
     model_dialog: Option<Entity<ModelDialog>>,
     spend: Option<Entity<SpendView>>,
@@ -544,7 +545,6 @@ impl Workspace {
         let evals_service = evals_view::service(user_data.clone(), Arc::clone(&store));
         let history = document_history(store, start_path, Vec::new());
         let (pane, quick_actions) = Self::open_pane(&services, &initial, window, cx);
-        let key_present = services.keys.status().present;
         let library = cx.new(|cx| LibraryPanel::new(user_data.clone(), window, cx));
         let frontmatter = Self::open_frontmatter(&services, window, cx);
         let utc_offset = utc_offset_minutes();
@@ -611,7 +611,7 @@ impl Workspace {
             menu_return: None,
             quick_actions,
             settings_saves: SettingsSaves::default(),
-            key_present,
+            key_missing: false,
             key_dialog: None,
             model_dialog: None,
             spend: None,
@@ -662,6 +662,7 @@ impl Workspace {
         self.start_watcher(window, cx);
         self.sync_library(cx);
         self.listen_for_launches(launches, window, cx);
+        self.await_key(cx);
         let notice =
             notice.or_else(|| (dropped > 0).then(|| (dropped_text(dropped), ToastTone::Neutral)));
         if let Some((text, tone)) = notice {
@@ -775,6 +776,37 @@ impl Workspace {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// Shows whether there is a key once the system keyring has answered.
+    fn await_key(&self, cx: &mut Context<Self>) {
+        let services = Arc::clone(&self.services);
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        // Its own thread: the keyring may wait for the user, which would hold a pool thread.
+        let thread = std::thread::Builder::new()
+            .name("await-key".into())
+            .spawn(move || {
+                if sender.send(services.keys.loaded_status()).is_err() {
+                    log::debug!("The window closed before the key was read");
+                }
+            });
+        if thread.log_err().is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let Ok(details) = receiver.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.key_missing = !details.present;
+                if let Some(dialog) = &this.key_dialog {
+                    dialog.update(cx, |dialog, cx| dialog.key_read(details, cx));
+                }
+                cx.notify();
+            })
+            .log_warn();
         })
         .detach();
     }
@@ -2734,7 +2766,7 @@ impl Workspace {
         let dialog = cx.new(|cx| KeyDialog::new(Arc::clone(&self.services), window, cx));
         let events = cx.subscribe_in(&dialog, window, |this, _, event: &KeyEvent, window, cx| {
             match event {
-                KeyEvent::State(state) => this.key_present = state.present,
+                KeyEvent::State(state) => this.key_missing = !state.present,
                 KeyEvent::Saved(message) => this.notify_success(message.clone(), cx),
                 KeyEvent::Close => {
                     this.key_dialog = None;
@@ -3937,7 +3969,7 @@ impl Workspace {
                             .children(version_bar),
                     )
                     .child(div().flex_1().min_h_0().child(content))
-                    .when(!self.key_present, |this| {
+                    .when(self.key_missing, |this| {
                         this.child(self.render_missing_key(roles, cx))
                     }),
             )

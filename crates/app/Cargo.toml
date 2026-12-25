@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
+gpui-pre-wgpu.workspace = true
 serde_json.workspace = true
 log.workspace = true
 desafinado-core = { path = "../core" }

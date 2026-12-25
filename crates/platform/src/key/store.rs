@@ -1,7 +1,7 @@
 use desafinado_core::log_err::LogErr;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, PoisonError};
 
 use desafinado_ai::api_key::ApiKey;
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,9 @@ impl Held {
 }
 
 struct State {
+    /// The stored key is still being read, which can take as long as the keyring needs
+    /// (it may be asking the user to unlock it).
+    loading: bool,
     held: Held,
     on_disk: Option<StoredFormat>,
     keyring_available: bool,
@@ -117,6 +120,17 @@ pub struct KeyStore {
     keyring: Box<dyn Keyring>,
     file: Box<dyn KeyFile>,
     state: Mutex<State>,
+    loaded: Condvar,
+}
+
+/// Ends the load however it ends, so nothing waits for a key that will not come.
+struct EndLoad<'a>(&'a KeyStore);
+
+impl Drop for EndLoad<'_> {
+    fn drop(&mut self) {
+        self.0.lock().loading = false;
+        self.0.loaded.notify_all();
+    }
 }
 
 const KEYRING_DATA: &str = "openrouter-key";
@@ -150,17 +164,23 @@ impl KeyStore {
             keyring,
             file,
             state: Mutex::new(State {
+                loading: false,
                 held: Held::none(),
                 on_disk: None,
                 keyring_available: false,
             }),
+            loaded: Condvar::new(),
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_loaded(&self) -> std::sync::MutexGuard<'_, State> {
+        self.loaded
+            .wait_while(self.lock(), |state| state.loading)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn details(&self, state: &State) -> KeyDetails {
@@ -174,38 +194,60 @@ impl KeyStore {
         }
     }
 
+    /// What is known now; while the stored key is still being read, that there is none.
     pub fn status(&self) -> KeyDetails {
         self.details(&self.lock())
     }
 
-    pub fn current(&self) -> Option<ApiKey> {
-        self.lock().held.key.clone()
+    /// Waits for the stored key to be read, so not for the UI thread.
+    pub fn loaded_status(&self) -> KeyDetails {
+        self.details(&self.lock_loaded())
     }
 
+    /// The key. Waits for the stored one to be read, so not for the UI thread.
+    pub fn current(&self) -> Option<ApiKey> {
+        self.lock_loaded().held.key.clone()
+    }
+
+    /// Says that [`Self::load`] is about to run on another thread, so that whoever needs the
+    /// key from here on waits for it.
+    pub fn expect_load(&self) {
+        self.lock().loading = true;
+    }
+
+    /// Reads the stored key without holding up [`Self::status`]. A key saved or removed in
+    /// the meantime wins over what was read.
     pub fn load(&self) -> KeyDetails {
-        let mut state = self.lock();
-        state.keyring_available = self.keyring.available();
+        self.expect_load();
+        let _end = EndLoad(self);
+        let keyring_available = self.keyring.available();
         let text = self.file.read();
         let stored = match &text {
             Ok(Some(text)) => parse_stored(text),
             _ => None,
         };
-        state.on_disk = stored.as_ref().map(|(format, _)| *format);
-        state.held = match (&text, stored) {
+        let on_disk = stored.as_ref().map(|(format, _)| *format);
+        let held = match (&text, stored) {
             (Ok(None), _) => Held::none(),
             (Err(_), _) | (Ok(Some(_)), None) => Held::unreadable(),
-            (Ok(Some(_)), Some((format, data))) => self.decrypt(&state, format, &data),
+            (Ok(Some(_)), Some((format, data))) => self.decrypt(keyring_available, format, &data),
         };
+        let mut state = self.lock();
+        if state.loading {
+            state.keyring_available = keyring_available;
+            state.on_disk = on_disk;
+            state.held = held;
+        }
         self.details(&state)
     }
 
-    fn decrypt(&self, state: &State, format: StoredFormat, data: &str) -> Held {
+    fn decrypt(&self, keyring_available: bool, format: StoredFormat, data: &str) -> Held {
         let key = match format {
             StoredFormat::PlainText => {
                 base64::decode(data).and_then(|bytes| String::from_utf8(bytes).ok())
             }
             StoredFormat::Keyring => {
-                if !state.keyring_available {
+                if !keyring_available {
                     return Held::unreadable();
                 }
                 self.keyring.get().log_warn().flatten()
@@ -215,6 +257,14 @@ impl KeyStore {
             Some(key) if !key.is_empty() => Held::with(&key, format.as_storage()),
             _ => Held::unreadable(),
         }
+    }
+
+    /// Locks the state to change the key, which ends a load still running.
+    fn lock_to_change(&self) -> std::sync::MutexGuard<'_, State> {
+        let mut state = self.lock();
+        state.loading = false;
+        self.loaded.notify_all();
+        state
     }
 
     fn persist(&self, state: &mut State, key: &str, format: StoredFormat) -> Option<Held> {
@@ -249,7 +299,7 @@ impl KeyStore {
     }
 
     pub fn save(&self, key: &str) -> KeyDetails {
-        let mut state = self.lock();
+        let mut state = self.lock_to_change();
         state.keyring_available = self.keyring.available();
         let persisted = if state.keyring_available {
             self.persist(&mut state, key, StoredFormat::Keyring)
@@ -274,7 +324,7 @@ impl KeyStore {
     }
 
     pub fn clear(&self) -> KeyDetails {
-        let mut state = self.lock();
+        let mut state = self.lock_to_change();
         self.file.remove().log_err();
         self.keyring.delete().log_err();
         state.on_disk = None;
@@ -393,6 +443,99 @@ mod tests {
 
     fn store(keyring: &FakeKeyring, file: &FakeFile) -> KeyStore {
         KeyStore::new(Box::new(keyring.clone()), Box::new(file.clone()))
+    }
+
+    /// A keyring that answers only once `answer` is dropped, like one waiting to be unlocked.
+    struct SlowKeyring {
+        keyring: FakeKeyring,
+        asked: std::sync::mpsc::SyncSender<()>,
+        answer: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Keyring for SlowKeyring {
+        fn available(&self) -> bool {
+            self.asked.send(()).unwrap();
+            assert!(self.answer.lock().unwrap().recv().is_err());
+            self.keyring.available()
+        }
+        fn backend(&self) -> String {
+            self.keyring.backend()
+        }
+        fn set(&self, secret: &str) -> Result<(), KeyringError> {
+            self.keyring.set(secret)
+        }
+        fn get(&self) -> Result<Option<String>, KeyringError> {
+            self.keyring.get()
+        }
+        fn delete(&self) -> Result<(), KeyringError> {
+            self.keyring.delete()
+        }
+    }
+
+    /// A store holding "stored" whose load is waiting for the keyring, and what lets it go on.
+    fn loading_store() -> (
+        Arc<KeyStore>,
+        std::thread::JoinHandle<KeyDetails>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (keyring, file) = (FakeKeyring::new(true), FakeFile::default());
+        store(&keyring, &file).save("stored");
+        let (asked, was_asked) = std::sync::mpsc::sync_channel(1);
+        let (answer, answered) = std::sync::mpsc::channel();
+        let slow = SlowKeyring {
+            keyring,
+            asked,
+            answer: Mutex::new(answered),
+        };
+        let store = Arc::new(KeyStore::new(Box::new(slow), Box::new(file)));
+        let loading = Arc::clone(&store);
+        let load = std::thread::spawn(move || loading.load());
+        was_asked.recv().unwrap();
+        (store, load, answer)
+    }
+
+    #[test]
+    fn a_slow_keyring_holds_up_the_key_but_not_the_status() {
+        let (store, load, answer) = loading_store();
+        assert!(!store.status().present);
+        let waiting = Arc::clone(&store);
+        let key = std::thread::spawn(move || waiting.current());
+        drop(answer);
+        assert_eq!(
+            key.join().unwrap().as_ref().map(ApiKey::expose),
+            Some("stored")
+        );
+        assert!(load.join().unwrap().present);
+        assert!(store.status().present);
+    }
+
+    #[test]
+    fn whoever_needs_the_key_waits_for_a_load_that_has_not_started_yet() {
+        let (keyring, file) = (FakeKeyring::new(true), FakeFile::default());
+        store(&keyring, &file).save("stored");
+        let store = Arc::new(store(&keyring, &file));
+        store.expect_load();
+        let waiting = Arc::clone(&store);
+        let details = std::thread::spawn(move || waiting.loaded_status());
+        store.load();
+        assert!(details.join().unwrap().present);
+    }
+
+    #[test]
+    fn a_load_that_panics_does_not_leave_anyone_waiting() {
+        let (store, load, answer) = loading_store();
+        answer.send(()).unwrap();
+        assert!(load.join().is_err());
+        assert_eq!(store.current(), None);
+    }
+
+    #[test]
+    fn a_key_removed_while_the_stored_one_is_read_stays_removed() {
+        let (store, load, answer) = loading_store();
+        assert!(!store.clear().present);
+        drop(answer);
+        assert!(!load.join().unwrap().present);
+        assert_eq!(store.current(), None);
     }
 
     #[test]
