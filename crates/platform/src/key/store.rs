@@ -632,7 +632,7 @@ mod tests {
         assert!(store.status().reading);
         assert_eq!(store.current(NOW), Err(KeyNotRead));
         let waiting = Arc::clone(&store);
-        let key = std::thread::spawn(move || waiting.current(Duration::from_secs(60)));
+        let key = std::thread::spawn(move || waiting.current(Duration::from_mins(1)));
         drop(answer);
         let key = key.join().unwrap().unwrap();
         assert_eq!(key.as_ref().map(ApiKey::expose), Some("stored"));
