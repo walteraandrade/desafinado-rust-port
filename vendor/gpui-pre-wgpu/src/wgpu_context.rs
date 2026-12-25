@@ -493,10 +493,11 @@ impl WgpuContext {
         Self::instance_with(wgpu::Backends::VULKAN, display)
     }
 
-    /// Loads the Vulkan drivers on a thread, so the first window finds them ready. Call it
-    /// before the application starts; without it the first window loads them itself.
+    /// Loads the Vulkan drivers on a thread, so the first window finds them ready. Not
+    /// before the platform has taken its variables out of the environment: the drivers read
+    /// it through C, unguarded.
     #[cfg(not(target_family = "wasm"))]
-    pub fn preload() {
+    pub(crate) fn preload() {
         let load = || {
             let instance = Self::vulkan_instance(None);
             // Listing the GPUs makes the drivers open them now instead of at the first window.

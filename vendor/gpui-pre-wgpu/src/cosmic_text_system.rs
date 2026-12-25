@@ -129,6 +129,8 @@ impl CosmicTextSystem {
     }
 
     pub fn new(system_font_fallback: &str) -> Self {
+        #[cfg(target_os = "linux")]
+        crate::WgpuContext::preload();
         let font_system = FontSystem::new();
 
         Self(RwLock::new(CosmicTextSystemState {

@@ -21,6 +21,7 @@ use desafinado_ai::{
     schemas::parse_suggestion,
     text::utf16_len,
 };
+use desafinado_core::log_err::LogErr;
 use desafinado_core::suggestions::{ClientError, SuggestionResult};
 use desafinado_platform::openrouter::{GenerationSchedule, OpenRouterClient, fetch_generation};
 
@@ -32,6 +33,10 @@ use crate::{
     services::Services,
 };
 
+/// How long a request waits for the keyring to give the key. Short: it holds a pool thread,
+/// and a request stopped meanwhile must not go out much later, when the keyring is unlocked.
+const KEY_PATIENCE: Duration = Duration::from_secs(3);
+
 pub struct OpenRouterAi {
     services: Arc<Services>,
 }
@@ -42,7 +47,14 @@ impl OpenRouterAi {
     }
 
     fn client(&self, timeout_ms: u64) -> Result<OpenRouterClient, ClientError> {
-        Ok(OpenRouterClient::from_env(self.services.keys.current())?
+        let key =
+            self.services
+                .keys
+                .current(KEY_PATIENCE)
+                .map_err(|error| ClientError::Unknown {
+                    message: error.to_string(),
+                })?;
+        Ok(OpenRouterClient::from_env(key)?
             .with_timeout(Duration::from_millis(timeout_ms))
             .with_stall(Some(Duration::from_millis(DEFAULT_STALL_MS.chunk))))
     }
@@ -98,16 +110,18 @@ impl OpenRouterAi {
         };
         let held = services.hold_record(shape(None));
         std::thread::spawn(move || {
-            let generation = OpenRouterClient::from_env(services.keys.current())
-                .inspect_err(|error| log::warn!("No client to price the call: {error:?}"))
-                .ok()
-                .and_then(|client| {
-                    fetch_generation(
-                        &client,
-                        response_id.as_deref(),
-                        &GenerationSchedule::default(),
-                    )
-                });
+            let generation = OpenRouterClient::from_env(
+                services.keys.current(KEY_PATIENCE).log_warn().flatten(),
+            )
+            .inspect_err(|error| log::warn!("No client to price the call: {error:?}"))
+            .ok()
+            .and_then(|client| {
+                fetch_generation(
+                    &client,
+                    response_id.as_deref(),
+                    &GenerationSchedule::default(),
+                )
+            });
             services.complete_record(held, shape(generation));
         });
     }

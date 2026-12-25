@@ -162,8 +162,6 @@ fn main() {
             None
         }
     };
-    // Before anything else a first instance does: it runs while the rest is set up.
-    gpui_wgpu::WgpuContext::preload();
     let launch =
         launch_file_of(&argv, &cwd).map(|path| std::fs::canonicalize(&path).unwrap_or(path));
     let services = {

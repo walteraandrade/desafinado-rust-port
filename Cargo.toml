@@ -18,8 +18,6 @@ unicode-segmentation = "1"
 thiserror = "2"
 log = "0.4"
 rustix = { version = "1.1.6", features = ["fs", "process"] }
-# Only to load the GPU drivers early; the version gpui-kit uses, patched below.
-gpui-pre-wgpu = "=0.3.12"
 gpui-kit = { version = "=0.9.1", features = ["tree-sitter-markdown"] }
 # The motion library, pinned to one revision of its GitHub repository. Both crates must
 # come from the same revision: the editor hands ginga's types to ginga-gpui.

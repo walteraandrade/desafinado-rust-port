@@ -2400,7 +2400,6 @@ dependencies = [
  "futures",
  "ginga-gpui",
  "gpui-kit",
- "gpui-pre-wgpu",
  "log",
  "rustix",
  "serde_json",
