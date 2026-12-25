@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/ai", "crates/core", "crates/features", "crates/platform", "crates/runtime", "crates/app"]
-exclude = ["spikes/gpui-editor", "vendor/gpui-base", "tools/xdrive"]
+exclude = ["spikes/gpui-editor", "vendor/gpui-base", "vendor/gpui-pre-wgpu", "tools/xdrive"]
 
 [workspace.package]
 version = "0.1.0"
@@ -95,3 +95,6 @@ unused_result_ok = "warn"
 # Replacement shows in the text (ADR 0003). vendor/gpui-base/PATCH.md lists the changes.
 [patch.crates-io]
 gpui-base = { path = "vendor/gpui-base" }
+# gpui-pre-wgpu 0.3.12 that tries Vulkan before loading the OpenGL drivers, so the window
+# opens sooner. vendor/gpui-pre-wgpu/PATCH.md lists the changes.
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }

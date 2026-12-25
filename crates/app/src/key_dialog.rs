@@ -24,6 +24,9 @@ pub fn init(cx: &mut App) {
 }
 
 pub fn describe_key_state(state: &KeyDetails) -> String {
+    if state.reading {
+        return "Reading the key from the system keyring. If it is locked, unlock it.".into();
+    }
     match state.storage {
         KeyStorage::Keyring => format!("Stored in the system keyring ({}).", state.backend),
         KeyStorage::PlainText => "Stored as plain text on this machine, like .env.".into(),
@@ -107,6 +110,14 @@ impl KeyDialog {
             error: None,
             _task: None,
             _subscriptions: vec![changes],
+        }
+    }
+
+    /// The stored key was read after the dialog opened.
+    pub fn key_read(&mut self, state: KeyDetails, cx: &mut Context<Self>) {
+        if !self.busy {
+            self.state = state;
+            cx.notify();
         }
     }
 
@@ -341,6 +352,7 @@ mod tests {
             keyring_stored: false,
             backend: "gnome-libsecret".into(),
             unreadable: false,
+            reading: false,
         }
     }
 
@@ -353,6 +365,13 @@ mod tests {
         assert_eq!(
             describe_key_state(&details(KeyStorage::None)),
             "No key set."
+        );
+        assert!(
+            describe_key_state(&KeyDetails {
+                reading: true,
+                ..details(KeyStorage::None)
+            })
+            .starts_with("Reading the key")
         );
         let unreadable = KeyDetails {
             unreadable: true,

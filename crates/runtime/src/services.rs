@@ -29,6 +29,20 @@ pub struct Services {
     unrecorded: AtomicU64,
 }
 
+/// Reads the key on its own thread: the system keyring answers over D-Bus and may be slow,
+/// or wait for the user to unlock it, and the window must not wait with it.
+fn load_key(services: &Arc<Services>) {
+    let loading = Arc::clone(services);
+    let thread = std::thread::Builder::new()
+        .name("load-key".into())
+        .spawn(move || {
+            loading.keys.load();
+        });
+    if thread.log_err().is_none() {
+        services.keys.load();
+    }
+}
+
 const MODEL_FILE: &str = "model.txt";
 
 impl Services {
@@ -78,12 +92,12 @@ impl Services {
             Box::new(SecretServiceKeyring),
             Box::new(FsKeyFile::new(key_file_path(&user_data))),
         );
-        keys.load();
+        keys.expect_load();
         let configured = std::fs::read_to_string(user_data.join(MODEL_FILE))
             .ok()
             .filter(|text| !text.trim().is_empty())
             .or_else(|| std::env::var("DESAFINADO_MODEL").ok());
-        Arc::new(Self {
+        let services = Arc::new(Self {
             log: AiCallLog::new(&user_data),
             model: Mutex::new(resolve_model(configured.as_deref())),
             pending: Mutex::new(BTreeMap::new()),
@@ -91,7 +105,9 @@ impl Services {
             unrecorded: AtomicU64::new(0),
             keys,
             user_data,
-        })
+        });
+        load_key(&services);
+        services
     }
 
     pub fn model(&self) -> String {

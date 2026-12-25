@@ -147,7 +147,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
 
-Rules for changes, for people and coding agents alike, are in [AGENTS.md](AGENTS.md). CI runs those three checks on every pull request and push to `main`, builds the app and starts it off-screen under Xvfb ([`scripts/smoke.sh`](scripts/smoke.sh)). A separate `deny` job runs [`cargo deny`](deny.toml) for known vulnerabilities, licenses and crate sources, and a `gpui-base` job checks the format of the vendored, patched `gpui-base` and runs its tests. A pull request should pass all three jobs before it merges.
+Rules for changes, for people and coding agents alike, are in [AGENTS.md](AGENTS.md). CI runs those three checks on every pull request and push to `main`, builds the app and starts it off-screen under Xvfb ([`scripts/smoke.sh`](scripts/smoke.sh)). A separate `deny` job runs [`cargo deny`](deny.toml) for known vulnerabilities, licenses and crate sources, and a `gpui-base` job checks the format of both vendored crates and runs the tests of the patched `gpui-base`. A pull request should pass all three jobs before it merges.
 
 To check a change against the real model, `cargo run -p desafinado-runtime --bin ai-check` sends one suggestion, two review-mode decisions to Jev, one Comment review and one review pass to OpenRouter and prints what they cost. It spends real money (a fraction of a cent).
 
@@ -162,7 +162,7 @@ To check a change against the real model, `cargo run -p desafinado-runtime --bin
 | [`runtime`](crates/runtime) | Wires the services and the AI backend together; the `ai-check` binary |
 | [`app`](crates/app) | The GPUI window and every view; the `desafinado` binary |
 
-[`spikes/gpui-editor`](spikes/gpui-editor) is the throwaway spike behind ADR 0001 and is not part of the workspace. [`vendor/gpui-base`](vendor/gpui-base) is gpui-kit's `gpui-base` crate, patched with inlays and block zones so Suggestions show in the text ([ADR 0003](docs/adr/0003-inline-suggestions-on-patched-gpui-base.md)); it replaces the published crate through `[patch.crates-io]`.
+[`spikes/gpui-editor`](spikes/gpui-editor) is the throwaway spike behind ADR 0001 and is not part of the workspace. [`vendor/gpui-base`](vendor/gpui-base) is gpui-kit's `gpui-base` crate, patched with inlays and block zones so Suggestions show in the text ([ADR 0003](docs/adr/0003-inline-suggestions-on-patched-gpui-base.md)); it replaces the published crate through `[patch.crates-io]`. [`vendor/gpui-pre-wgpu`](vendor/gpui-pre-wgpu) is GPUI's renderer, replaced the same way so the window opens sooner ([PATCH.md](vendor/gpui-pre-wgpu/PATCH.md)).
 
 **Environment variables.** All optional; mostly for development and scripted checks.
 
